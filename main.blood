@@ -1,0 +1,29 @@
+namespace bloodbase
+
+pub fn startup_banner(cfg: bloodbase.config.Config) -> str {
+    "BloodBase configured on ${cfg.host}:${cfg.port} (db: ${cfg.db_path})\n"
+}
+
+pub fn format_startup_error(msg: str) -> str {
+    let err = bloodbase.core.BbError.Internal(msg.clone())
+    let resp = err.to_http_response()
+    "HTTP ${resp.status}: ${err.to_json()}\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let banner = try {
+        let cfg = bloodbase.config.Config.load("bloodbase.json")?
+        startup_banner(cfg)
+    } catch {
+        std.sys.IoError { .. } => format_startup_error("I/O error reading config")
+        std.Malformed { .. } => format_startup_error("Malformed config value")
+        std.Overflow { .. } => format_startup_error("Port out of range")
+        std.json.Bad { .. } => format_startup_error("Invalid JSON in bloodbase.json")
+    }
+    std.sys.Stdio.write_out(banner)?
+}
+
+test "startup banner" {
+    let cfg = bloodbase.config.Config.default()
+    assert startup_banner(cfg) == "BloodBase configured on 127.0.0.1:8080 (db: bloodbase.db)\n"
+}

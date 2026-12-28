@@ -1,0 +1,105 @@
+namespace bloodbase.config
+
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8080
+    pub db_path: str = "bloodbase.db"
+    pub storage_dir: str = "./storage"
+    pub jwt_secret: str = "dev-insecure-change-me"
+    pub schema_path: str = "bloodbase.json"
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn Config.from_json_str(raw: str) -> Config fails { std.json.Bad } {
+    std.json.decode<Config>(raw)?
+}
+
+pub fn Config.apply_env(mut cfg: Config) needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    if std.sys.Env.var("BLOODBASE_HOST") is .Some(v) {
+        cfg.host = v
+    }
+    if std.sys.Env.var("BLOODBASE_PORT") is .Some(p) {
+        let parsed = std.num.parse_u64(p)?
+        if parsed == 0u64 || parsed > 65535u64 {
+            fail std.Overflow {}
+        }
+        cfg.port = parsed.to_u16()
+    }
+    if std.sys.Env.var("BLOODBASE_DB") is .Some(v) {
+        cfg.db_path = v
+    }
+    if std.sys.Env.var("BLOODBASE_STORAGE") is .Some(v) {
+        cfg.storage_dir = v
+    }
+    if std.sys.Env.var("BLOODBASE_SECRET") is .Some(v) {
+        cfg.jwt_secret = v
+    }
+    if std.sys.Env.var("BLOODBASE_SCHEMA") is .Some(v) {
+        cfg.schema_path = v
+    }
+}
+
+pub fn Config.load(path: str) -> Config
+    needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad }
+{
+    let cfg = if std.sys.Fs.exists(path)? {
+        let raw = std.sys.Fs.read_text(path)?
+        Config.from_json_str(raw)?
+    } else {
+        Config.default()
+    }
+    cfg.apply_env()?
+    cfg
+}
+
+test "config defaults" {
+    let cfg = Config.default()
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 8080
+    assert cfg.db_path == "bloodbase.db"
+    assert cfg.storage_dir == "./storage"
+    assert cfg.schema_path == "bloodbase.json"
+}
+
+test "config json partial override" {
+    let cfg = Config.from_json_str("{\"port\":9090,\"db_path\":\"app.db\"}")?
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 9090
+    assert cfg.db_path == "app.db"
+    assert cfg.storage_dir == "./storage"
+}
+
+test "config load missing file uses defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let cfg = Config.load("nonexistent.json")?
+        assert cfg.port == 8080
+    }
+}
+
+test "config load from MemFs file" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.write_text("bloodbase.json", "{\"host\":\"0.0.0.0\",\"port\":3000}")?
+        let cfg = Config.load("bloodbase.json")?
+        assert cfg.host == "0.0.0.0"
+        assert cfg.port == 3000
+    }
+}
+
+test "config env overrides" {
+    let env_map = std.sys.EnvMap.from([
+        ("BLOODBASE_PORT", "4000"),
+        ("BLOODBASE_DB", "env.db"),
+        ("BLOODBASE_SECRET", "s3cr3t"),
+    ])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map) } {
+        let cfg = Config.load("missing.json")?
+        assert cfg.port == 4000
+        assert cfg.db_path == "env.db"
+        assert cfg.jwt_secret == "s3cr3t"
+    }
+}

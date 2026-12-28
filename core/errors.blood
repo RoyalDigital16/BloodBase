@@ -1,0 +1,84 @@
+namespace bloodbase.core
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorDetail {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorEnvelope {
+    pub error: ErrorDetail
+}
+
+@derive(Eq, Show)
+pub enum BbError {
+    BadRequest(str),
+    Unauthorized(str),
+    Forbidden(str),
+    NotFound(str),
+    Conflict(str),
+    Unprocessable(str),
+    Internal(str),
+}
+
+pub fn BbError.status_code(e: BbError) -> u16 {
+    match e {
+        .BadRequest(_) => 400
+        .Unauthorized(_) => 401
+        .Forbidden(_) => 403
+        .NotFound(_) => 404
+        .Conflict(_) => 409
+        .Unprocessable(_) => 422
+        .Internal(_) => 500
+    }
+}
+
+pub fn BbError.error_code(e: BbError) -> str {
+    match e {
+        .BadRequest(_) => "bad_request"
+        .Unauthorized(_) => "unauthorized"
+        .Forbidden(_) => "forbidden"
+        .NotFound(_) => "not_found"
+        .Conflict(_) => "conflict"
+        .Unprocessable(_) => "unprocessable"
+        .Internal(_) => "internal"
+    }
+}
+
+pub fn BbError.message(e: BbError) -> str {
+    match e {
+        .BadRequest(m) => m.clone()
+        .Unauthorized(m) => m.clone()
+        .Forbidden(m) => m.clone()
+        .NotFound(m) => m.clone()
+        .Conflict(m) => m.clone()
+        .Unprocessable(m) => m.clone()
+        .Internal(m) => m.clone()
+    }
+}
+
+pub fn BbError.to_json(e: BbError) -> str {
+    let env = ErrorEnvelope {
+        error: ErrorDetail {
+            code: e.error_code()
+            message: e.message()
+        }
+    }
+    std.json.encode<ErrorEnvelope>(env)
+}
+
+pub fn BbError.to_http_response(e: BbError) -> http.Response {
+    http.Response.json(e.status_code(), e.to_json())
+}
+
+test "error status codes and json format" {
+    let err = BbError.Forbidden("Read access denied")
+    assert err.status_code() == 403
+    assert err.error_code() == "forbidden"
+    assert err.message() == "Read access denied"
+    let json = err.to_json()
+    assert json == "{\"error\":{\"code\":\"forbidden\",\"message\":\"Read access denied\"}}"
+    let resp = err.to_http_response()
+    assert resp.status == 403
+}
