@@ -1,0 +1,108 @@
+namespace bloodbase.api
+
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/health", 100u32)?
+    bloodbase.auth.register_auth_routes(mut b)?
+    b.add(.Get, "/api/v1/collections/{table}", 10u32)?
+    b.add(.Post, "/api/v1/collections/{table}", 11u32)?
+    b.add(.Get, "/api/v1/collections/{table}/{id}", 12u32)?
+    b.add(.Patch, "/api/v1/collections/{table}/{id}", 13u32)?
+    b.add(.Delete, "/api/v1/collections/{table}/{id}", 14u32)?
+    b.add(.Get, "/api/v1/changelog/{table}", 15u32)?
+}
+
+pub fn dispatch_route(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+    rp_id: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    match req.route_id() {
+        100u32 => raw_json_response(200u16, "{\"status\":\"ok\"}")
+        10u32 => handle_collection_list(req, schema, jwt_secret)
+        11u32 => handle_collection_insert(req, schema, jwt_secret)
+        12u32 => handle_collection_get(req, schema, jwt_secret)
+        13u32 => handle_collection_update(req, schema, jwt_secret)
+        14u32 => handle_collection_delete(req, schema, jwt_secret)
+        15u32 => handle_changelog_list(req, schema, jwt_secret)
+        _ => bloodbase.auth.dispatch_auth_route(req, jwt_secret, rp_id)
+    }
+}
+
+pub layer BloodBaseApi(
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+    rp_id: str,
+): http.App needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) { return ans }
+        dispatch_route(req, schema, jwt_secret, rp_id)
+    }
+}
+
+test "CRUD REST endpoints with Owner RLS and changelog" {
+    let schema_json = "{\"collections\":[{\"name\":\"todos\",\"columns\":[{\"name\":\"title\",\"type\":\"text\",\"required\":true},{\"name\":\"done\",\"type\":\"bool\",\"default_sql\":\"0\"},{\"name\":\"owner_id\",\"type\":\"text\",\"required\":true}],\"policies\":{\"read\":\"owner:owner_id\",\"insert\":\"owner:owner_id\",\"update\":\"owner:owner_id\",\"delete\":\"owner:owner_id\"}}]}"
+    let schema = std.json.decode<bloodbase.core.SchemaDef>(schema_json)?
+    let secret = "test-jwt-secret-key-32-bytes-min!"
+
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, BloodBaseApi(schema.clone(), secret, "localhost") } {
+        bloodbase.db.migrate_schema(schema)?
+
+        let tok_u1 = bloodbase.auth.issue_token("u1", "authenticated", secret, 3600i64)?
+        let tok_u2 = bloodbase.auth.issue_token("u2", "authenticated", secret, 3600i64)?
+
+        // 1. Anon rejected (403)
+        let anon_list = http.call(.Get, "/api/v1/collections/todos", "", "")
+        assert anon_list.status == 403u16
+
+        // 2. u1 inserts a todo (owner_id auto-filled)
+        let created_res = http.call(
+            .Post,
+            "/api/v1/collections/todos",
+            "Authorization: Bearer ${tok_u1}\r\n",
+            "{\"title\":\"Ship Phase 4\"}",
+        )
+        assert created_res.status == 201u16
+        let created_body = std.text.from_utf8_slice(created_res.body.as_bytes())?
+        let created_val = std.json.Value.parse(created_body)?
+        let row_id = created_val.get("id")?.as_str() ?? ""
+        assert !row_id.is_empty()
+        assert (created_val.get("title")?.as_str() ?? "") == "Ship Phase 4"
+
+        // 3. u1 can list & filter; u2 sees empty list
+        let u1_list = http.call(.Get, "/api/v1/collections/todos?limit=10", "Authorization: Bearer ${tok_u1}\r\n", "")
+        assert u1_list.status == 200u16
+        let u1_arr = std.json.Value.parse(std.text.from_utf8_slice(u1_list.body.as_bytes())?)?
+        assert u1_arr.len() == 1u64
+
+        let u2_list = http.call(.Get, "/api/v1/collections/todos", "Authorization: Bearer ${tok_u2}\r\n", "")
+        assert u2_list.status == 200u16
+        let u2_arr = std.json.Value.parse(std.text.from_utf8_slice(u2_list.body.as_bytes())?)?
+        assert u2_arr.len() == 0u64
+
+        // 4. u2 cannot PATCH or DELETE u1's row (403)
+        let u2_patch = http.call(.Patch, "/api/v1/collections/todos/${row_id}", "Authorization: Bearer ${tok_u2}\r\n", "{\"done\":true}")
+        assert u2_patch.status == 403u16
+        let u2_del = http.call(.Delete, "/api/v1/collections/todos/${row_id}", "Authorization: Bearer ${tok_u2}\r\n", "")
+        assert u2_del.status == 403u16
+
+        // 5. u1 can PATCH and DELETE
+        let u1_patch = http.call(.Patch, "/api/v1/collections/todos/${row_id}", "Authorization: Bearer ${tok_u1}\r\n", "{\"done\":true}")
+        assert u1_patch.status == 200u16
+        let u1_del = http.call(.Delete, "/api/v1/collections/todos/${row_id}", "Authorization: Bearer ${tok_u1}\r\n", "")
+        assert u1_del.status == 200u16
+
+        // 6. Changelog recorded INSERT, UPDATE, DELETE
+        let changes = bloodbase.db.list_changes_since("todos", 0i64, 10i64)?
+        assert changes.len() == 3u64
+        assert changes[0].op == "INSERT"
+        assert changes[1].op == "UPDATE"
+        assert changes[2].op == "DELETE"
+    }
+}

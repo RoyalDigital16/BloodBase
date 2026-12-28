@@ -1,0 +1,152 @@
+namespace bloodbase.api
+
+fn raw_json_response(status: u16, json_body: str) -> http.Response {
+    http.Response {
+        status
+        content_type: "application/json"
+        headers: ""
+        body: http.Body.Text(json_body.clone())
+    }
+}
+
+fn read_body_str(req: http.Request) -> str fails { bloodbase.core.BbError } {
+    try {
+        std.text.from_utf8_slice(req.body_bytes())?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Request body must be valid UTF-8")
+    }
+}
+
+pub fn handle_collection_list(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let table = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing table name")
+        let col = bloodbase.db.find_collection(schema, table)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let json_arr = bloodbase.db.list_rows(col, ctx, req.query())?
+        raw_json_response(200u16, json_arr)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_collection_get(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let table = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing table name")
+        let id = req.param(1u64) ?? fail bloodbase.core.BbError.BadRequest("Missing row id")
+        let col = bloodbase.db.find_collection(schema, table)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let json_obj = bloodbase.db.get_row_by_id(col, ctx, id)?
+        raw_json_response(200u16, json_obj)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_collection_insert(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    let res = try {
+        let table = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing table name")
+        let col = bloodbase.db.find_collection(schema, table)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let body = read_body_str(req)?
+        let (row_json, _) = bloodbase.db.insert_row(col, ctx, body)?
+        raw_json_response(201u16, row_json)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_collection_update(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let table = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing table name")
+        let id = req.param(1u64) ?? fail bloodbase.core.BbError.BadRequest("Missing row id")
+        let col = bloodbase.db.find_collection(schema, table)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let body = read_body_str(req)?
+        let (row_json, _) = bloodbase.db.update_row(col, ctx, id, body)?
+        raw_json_response(200u16, row_json)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_collection_delete(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let table = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing table name")
+        let id = req.param(1u64) ?? fail bloodbase.core.BbError.BadRequest("Missing row id")
+        let col = bloodbase.db.find_collection(schema, table)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let seq = bloodbase.db.delete_row(col, ctx, id)?
+        raw_json_response(200u16, "{\"deleted\":true,\"seq\":${seq}}")
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_changelog_list(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let table = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing table name")
+        let col = bloodbase.db.find_collection(schema, table)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let rule = bloodbase.core.PolicyRule.parse(col.policies.read)?
+        let rf = bloodbase.core.evaluate_read(rule, ctx)
+        if rf == .DenyAll {
+            fail bloodbase.core.BbError.Forbidden("Read access denied by table policy")
+        }
+        let entries = try {
+            bloodbase.db.list_changes_since(table, 0i64, 50i64)?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Failed to read changelog")
+        }
+        let filtered: Vec<bloodbase.db.ChangelogEntry> = []
+        for entry in move entries {
+            if bloodbase.core.check_row_access(rule, ctx, entry.owner_id) {
+                filtered.push(move entry)
+            }
+        }
+        http.Response.json(200u16, filtered)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}

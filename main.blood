@@ -24,21 +24,6 @@ pub fn validate_schema_policies(schema: bloodbase.core.SchemaDef) fails { bloodb
     }
 }
 
-layer BloodBaseHttp(jwt_secret: str, rp_id: str): http.App needs { sql.Db, std.sys.Random, std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        bloodbase.auth.register_auth_routes(mut b)?
-        b.add(.Get, "/health", 100u32)?
-    }
-
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(ans) { return ans }
-        if req.route_id() == 100u32 {
-            return http.Response { status: 200u16, content_type: "application/json", headers: "", body: http.Body.Text("{\"status\":\"ok\"}") }
-        }
-        bloodbase.auth.dispatch_auth_route(req, jwt_secret, rp_id)
-    }
-}
-
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let serve = if std.sys.Env.arg(1u64) is .Some(a) { a == "--serve" } else { false }
     let banner = try {
@@ -49,7 +34,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, st
             bloodbase.db.migrate_schema(schema)?
             if serve {
                 std.sys.Stdio.eprintln("BloodBase listening on http://127.0.0.1:${cfg.port}")
-                provide { std.tasks.PoolTasks, BloodBaseHttp(cfg.jwt_secret, cfg.rp_id) } {
+                provide { std.tasks.PoolTasks, bloodbase.api.BloodBaseApi(schema, cfg.jwt_secret, cfg.rp_id) } {
                     http.serve(cfg.port)?
                 }
             }

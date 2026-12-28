@@ -1,0 +1,77 @@
+namespace bloodbase.db
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct ChangelogEntry {
+    pub seq: i64
+    pub table_name: str
+    pub op: str
+    pub row_id: str
+    pub row_json: Option<str>
+    pub owner_id: Option<str>
+    pub created_at: i64
+}
+
+pub fn record_change(
+    tx: sql.TxScope,
+    table_name: str,
+    op: str,
+    row_id: str,
+    row_json: Option<str>,
+    owner_id: Option<str>,
+) -> i64
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error }
+{
+    let now = bloodbase.auth.now_unix_secs()
+    let p_json = if row_json is .Some(j) { sql.text(j) } else { sql.Val.Null }
+    let p_owner = if owner_id is .Some(o) { sql.text(o) } else { sql.Val.Null }
+    let out = sql.Db.run(
+        tx,
+        .Returning,
+        "INSERT INTO _bb_changelog(table_name, op, row_id, row_json, owner_id, created_at) VALUES(?, ?, ?, ?, ?, ?) RETURNING seq",
+        [
+            sql.text(table_name),
+            sql.text(op),
+            sql.text(row_id),
+            p_json,
+            p_owner,
+            sql.int(now),
+        ],
+        0u64,
+    )?
+    match out {
+        .Rows { rows } => {
+            if rows.items.is_empty() {
+                return 0i64
+            }
+            rows.items[0].vals[0].as_i64() ?? 0i64
+        }
+        .Exec { .. } => 0i64
+    }
+}
+
+pub fn list_changes_since(table_name: str, since_seq: i64, limit: i64) -> Vec<ChangelogEntry>
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    sql.query_as<ChangelogEntry>(
+        "SELECT seq, table_name, op, row_id, row_json, owner_id, created_at FROM _bb_changelog WHERE table_name = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        [sql.text(table_name), sql.int(since_seq), sql.int(limit)],
+    )?
+}
+
+test "changelog record and list since" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate_system()?
+        let s1 = record_change(.Auto, "todos", "INSERT", "t1", .Some("{\"id\":\"t1\"}"), .Some("u1"))?
+        let s2 = record_change(.Auto, "todos", "UPDATE", "t1", .Some("{\"id\":\"t1\",\"done\":true}"), .Some("u1"))?
+        let s3 = record_change(.Auto, "notes", "INSERT", "n1", .Some("{\"id\":\"n1\"}"), .Some("u2"))?
+        assert s2 > s1
+        assert s3 > s2
+
+        let todos_after_s1 = list_changes_since("todos", s1, 50i64)?
+        assert todos_after_s1.len() == 1u64
+        assert todos_after_s1[0].seq == s2
+        assert todos_after_s1[0].op == "UPDATE"
+    }
+}

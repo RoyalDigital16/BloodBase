@@ -1,0 +1,602 @@
+namespace bloodbase.db
+
+@derive(Copy, Eq, Show)
+pub enum FilterOp {
+    Eq,
+    Neq,
+    Gt,
+    Lt,
+    Like,
+}
+
+@derive(Eq, Show)
+pub struct FilterClause {
+    pub col: str
+    pub op: FilterOp
+    pub val: str
+}
+
+@derive(Eq, Show)
+pub struct ListQuery {
+    pub limit: i64 = 50i64
+    pub offset: i64 = 0i64
+    pub order_col: str = "created_at"
+    pub order_desc: bool = true
+    pub filters: Vec<FilterClause> = []
+}
+
+pub fn find_collection(schema: bloodbase.core.SchemaDef, name: str) -> bloodbase.core.CollectionDef
+    fails { bloodbase.core.BbError }
+{
+    for c in schema.collections {
+        if c.name == name {
+            return c.clone()
+        }
+    }
+    fail bloodbase.core.BbError.NotFound("Collection not found: ${name}")
+}
+
+pub fn is_known_column(col: bloodbase.core.CollectionDef, name: str) -> bool {
+    if name == "id" || name == "created_at" || name == "updated_at" {
+        return true
+    }
+    for c in col.columns {
+        if c.name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn column_type_of(col: bloodbase.core.CollectionDef, name: str) -> Option<bloodbase.core.ColumnType> {
+    if name == "id" {
+        return .Some(.Text)
+    }
+    if name == "created_at" || name == "updated_at" {
+        return .Some(.Timestamp)
+    }
+    for c in col.columns {
+        if c.name == name {
+            return .Some(c.col_type)
+        }
+    }
+    .None
+}
+
+fn find_char_index(s: str, ch: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn parse_list_query(raw_query: [u8], col: bloodbase.core.CollectionDef) -> ListQuery
+    fails { bloodbase.core.BbError }
+{
+    let q = ListQuery {}
+    if raw_query.len() == 0u64 {
+        return q
+    }
+    let qs = try {
+        std.text.from_utf8_slice(raw_query)?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Query string must be UTF-8")
+    }
+    let pairs = qs.split("&")
+    for pair in pairs {
+        if pair.is_empty() {
+            continue
+        }
+        let eq_idx = find_char_index(pair, 61u8) ?? fail bloodbase.core.BbError.BadRequest("Malformed query parameter: ${pair}")
+        let k_raw = pair[0u64..eq_idx].clone()
+        let v_raw = pair[(eq_idx + 1u64)..pair.len()].clone()
+        let k = ""
+        std.enc.push_percent_decode_form_lossy(mut k, k_raw)
+        let v = ""
+        std.enc.push_percent_decode_form_lossy(mut v, v_raw)
+
+        if k == "limit" {
+            let n = try { std.num.parse_i64(v)? } catch {
+                _ => fail bloodbase.core.BbError.BadRequest("Invalid limit")
+            }
+            if n < 1i64 || n > 200i64 {
+                fail bloodbase.core.BbError.BadRequest("limit must be between 1 and 200")
+            }
+            q.limit = n
+        } else if k == "offset" {
+            let n = try { std.num.parse_i64(v)? } catch {
+                _ => fail bloodbase.core.BbError.BadRequest("Invalid offset")
+            }
+            if n < 0i64 {
+                fail bloodbase.core.BbError.BadRequest("offset must be >= 0")
+            }
+            q.offset = n
+        } else if k == "order" {
+            if find_char_index(v, 46u8) is .Some(dot_idx) {
+                let ocol = v[0u64..dot_idx].clone()
+                let dir = v[(dot_idx + 1u64)..v.len()].clone()
+                if !is_known_column(col, ocol) {
+                    fail bloodbase.core.BbError.BadRequest("Unknown order column: ${ocol}")
+                }
+                if dir == "asc" {
+                    q.order_desc = false
+                } else if dir == "desc" {
+                    q.order_desc = true
+                } else {
+                    fail bloodbase.core.BbError.BadRequest("Order direction must be asc or desc")
+                }
+                q.order_col = move ocol
+            } else {
+                if !is_known_column(col, v) {
+                    fail bloodbase.core.BbError.BadRequest("Unknown order column: ${v}")
+                }
+                q.order_col = move v
+                q.order_desc = false
+            }
+        } else {
+            if !is_known_column(col, k) {
+                fail bloodbase.core.BbError.BadRequest("Unknown filter column: ${k}")
+            }
+            let dot_idx = find_char_index(v, 46u8) ?? fail bloodbase.core.BbError.BadRequest("Filter must be op.value for ${k}")
+            let op_str = v[0u64..dot_idx].clone()
+            let fval = v[(dot_idx + 1u64)..v.len()].clone()
+            let op = if op_str == "eq" {
+                FilterOp.Eq
+            } else if op_str == "neq" {
+                FilterOp.Neq
+            } else if op_str == "gt" {
+                FilterOp.Gt
+            } else if op_str == "lt" {
+                FilterOp.Lt
+            } else if op_str == "like" {
+                FilterOp.Like
+            } else {
+                fail bloodbase.core.BbError.BadRequest("Unsupported filter operator: ${op_str}")
+            }
+            q.filters.push(FilterClause { col: move k, op, val: move fval })
+        }
+    }
+    q
+}
+
+fn filter_op_sql(op: FilterOp) -> str {
+    match op {
+        .Eq => "="
+        .Neq => "!="
+        .Gt => ">"
+        .Lt => "<"
+        .Like => "LIKE"
+    }
+}
+
+fn val_to_json_into(v: sql.Val, ct: Option<bloodbase.core.ColumnType>, mut out: std.bytes.Bytes) {
+    if v.is_null() {
+        out.push_str("null")
+        return
+    }
+    if ct is .Some(t) {
+        if t == .Bool {
+            let b = if v.as_bool() is .Some(bv) {
+                bv
+            } else if v.as_i64() is .Some(iv) {
+                iv != 0i64
+            } else {
+                false
+            }
+            out.push_str(if b { "true" } else { "false" })
+            return
+        }
+        if t == .Json {
+            if v.as_str() is .Some(s) {
+                let parsed = try {
+                    let _ = std.json.Value.parse(s)?
+                    true
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                if parsed {
+                    out.push_str(s)
+                    return
+                }
+            }
+        }
+    }
+    if v.as_bool() is .Some(bv) {
+        out.push_str(if bv { "true" } else { "false" })
+    } else if v.as_i64() is .Some(iv) {
+        out.push_i64(iv)
+    } else if v.as_f64() is .Some(fv) {
+        out.push_str(std.json.encode<f64>(fv))
+    } else if v.as_str() is .Some(sv) {
+        out.push_str(std.json.encode<str>(sv.clone()))
+    } else {
+        out.push_str("null")
+    }
+}
+
+pub fn record_to_json(cols: [str], rec: sql.Record, col_def: bloodbase.core.CollectionDef) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0u64..cols.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str(std.json.encode<str>(cols[i].clone()))
+        out.push_str(":")
+        let ct = column_type_of(col_def, cols[i])
+        val_to_json_into(rec.vals[i], ct, mut out)
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn rows_to_json_array(rows: sql.Rows, col_def: bloodbase.core.CollectionDef) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0u64..rows.items.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str(record_to_json(rows.columns.view_of(), rows.items[i], col_def))
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+fn json_val_to_sql(v: std.json.Value, ct: bloodbase.core.ColumnType) -> sql.Val
+    fails { bloodbase.core.BbError }
+{
+    if v.is_null() {
+        return sql.Val.Null
+    }
+    match ct {
+        .Text => {
+            let s = v.as_str() ?? fail bloodbase.core.BbError.Unprocessable("Expected string value")
+            sql.text(s)
+        }
+        .Int | .Timestamp => {
+            let n = v.as_i64() ?? fail bloodbase.core.BbError.Unprocessable("Expected integer value")
+            sql.int(n)
+        }
+        .Float => {
+            let f = v.as_f64() ?? fail bloodbase.core.BbError.Unprocessable("Expected float value")
+            sql.Val.Real(f)
+        }
+        .Bool => {
+            let b = v.as_bool() ?? fail bloodbase.core.BbError.Unprocessable("Expected boolean value")
+            sql.int(if b { 1i64 } else { 0i64 })
+        }
+        .Json => {
+            sql.text(v.encode())
+        }
+    }
+}
+
+fn gen_row_id() -> str needs { std.sys.Random } fails { bloodbase.core.BbError } {
+    let raw = try { std.sys.Random.bytes(12u64)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("RNG failure")
+    }
+    "row_${std.enc.base64_str(raw.view_of(), .UrlNoPad)}"
+}
+
+fn select_columns_sql(col: bloodbase.core.CollectionDef) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("\"id\", \"created_at\", \"updated_at\"")
+    for c in col.columns {
+        b.push_str(", \"")
+        b.push_str(c.name)
+        b.push_str("\"")
+    }
+    b.to_str() ?? "\"id\""
+}
+
+fn query_rows_dyn(tx: sql.TxScope, sql_str: str, params: [sql.Val]) -> sql.Rows
+    needs { sql.Db }
+    fails { bloodbase.core.BbError }
+{
+    let out = try {
+        sql.Db.run(tx, .Query, sql_str, params, 0u64)?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Database query failed")
+    }
+    match out {
+        .Rows { rows } => rows
+        .Exec { .. } => sql.Rows { columns: [], items: [] }
+    }
+}
+
+pub fn list_rows(col: bloodbase.core.CollectionDef, ctx: bloodbase.core.AuthContext, raw_query: [u8]) -> str
+    needs { sql.Db }
+    fails { bloodbase.core.BbError }
+{
+    let rule = bloodbase.core.PolicyRule.parse(col.policies.read)?
+    let rf = bloodbase.core.evaluate_read(rule, ctx)
+    if rf == .DenyAll {
+        fail bloodbase.core.BbError.Forbidden("Read access denied by table policy")
+    }
+    let lq = parse_list_query(raw_query, col)?
+
+    let sql_b = std.bytes.Bytes.new()
+    sql_b.push_str("SELECT ")
+    sql_b.push_str(select_columns_sql(col))
+    sql_b.push_str(" FROM \"")
+    sql_b.push_str(col.name)
+    sql_b.push_str("\" WHERE 1=1")
+
+    let params: Vec<sql.Val> = []
+    if rf is .EqualsCol(ocol, oval) {
+        sql_b.push_str(" AND \"")
+        sql_b.push_str(ocol)
+        sql_b.push_str("\" = ?")
+        params.push(sql.text(oval))
+    }
+
+    for f in lq.filters {
+        sql_b.push_str(" AND \"")
+        sql_b.push_str(f.col)
+        sql_b.push_str("\" ")
+        sql_b.push_str(filter_op_sql(f.op))
+        sql_b.push_str(" ?")
+        params.push(sql.text(f.val))
+    }
+
+    sql_b.push_str(" ORDER BY \"")
+    sql_b.push_str(lq.order_col)
+    sql_b.push_str(if lq.order_desc { "\" DESC LIMIT ? OFFSET ?" } else { "\" ASC LIMIT ? OFFSET ?" })
+    params.push(sql.int(lq.limit))
+    params.push(sql.int(lq.offset))
+
+    let rows = query_rows_dyn(.Auto, sql_b.to_str() ?? "", params.view_of())?
+    rows_to_json_array(rows, col)
+}
+
+pub fn get_row_by_id(col: bloodbase.core.CollectionDef, ctx: bloodbase.core.AuthContext, id: str) -> str
+    needs { sql.Db }
+    fails { bloodbase.core.BbError }
+{
+    let rule = bloodbase.core.PolicyRule.parse(col.policies.read)?
+    let rf = bloodbase.core.evaluate_read(rule, ctx)
+    if rf == .DenyAll {
+        fail bloodbase.core.BbError.Forbidden("Read access denied by table policy")
+    }
+
+    let sql_b = std.bytes.Bytes.new()
+    sql_b.push_str("SELECT ")
+    sql_b.push_str(select_columns_sql(col))
+    sql_b.push_str(" FROM \"")
+    sql_b.push_str(col.name)
+    sql_b.push_str("\" WHERE \"id\" = ?")
+
+    let params: Vec<sql.Val> = [sql.text(id.clone())]
+    if rf is .EqualsCol(ocol, oval) {
+        sql_b.push_str(" AND \"")
+        sql_b.push_str(ocol)
+        sql_b.push_str("\" = ?")
+        params.push(sql.text(oval))
+    }
+
+    let rows = query_rows_dyn(.Auto, sql_b.to_str() ?? "", params.view_of())?
+    if rows.items.is_empty() {
+        fail bloodbase.core.BbError.NotFound("Row not found: ${id}")
+    }
+    record_to_json(rows.columns.view_of(), rows.items[0], col)
+}
+
+fn extract_owner_from_row(rows: sql.Rows, owner_col: str) -> Option<str> {
+    if rows.items.is_empty() {
+        return .None
+    }
+    let idx = rows.column_index(owner_col) ?? return .None
+    if rows.items[0].vals[idx].as_str() is .Some(s) {
+        return .Some(s.to_owned())
+    }
+    .None
+}
+
+pub fn insert_row(
+    col: bloodbase.core.CollectionDef,
+    ctx: bloodbase.core.AuthContext,
+    body_json: str,
+) -> (str, i64)
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    let rule = bloodbase.core.PolicyRule.parse(col.policies.insert)?
+    let parsed = try {
+        std.json.Value.parse(body_json)?
+    } catch {
+        _ => fail bloodbase.core.BbError.Unprocessable("Invalid JSON body")
+    }
+    if !parsed.is_object() {
+        fail bloodbase.core.BbError.Unprocessable("JSON body must be an object")
+    }
+
+    let owner_col_opt: Option<str> = if rule is .Owner(oc) { .Some(oc.clone()) } else { .None }
+    let row_owner: Option<str> = .None
+    if owner_col_opt is .Some(oc) {
+        if parsed.get_view(oc) is .Some(ov) {
+            if ov.as_str() is .Some(s) {
+                row_owner = .Some(s)
+            }
+        } else if ctx.user_id is .Some(uid) {
+            row_owner = .Some(uid.clone())
+        }
+    }
+    bloodbase.core.check_write(rule, ctx, row_owner.clone())?
+
+    let id = gen_row_id()?
+    let now = bloodbase.auth.now_unix_secs()
+
+    let sql_b = std.bytes.Bytes.new()
+    let ph_b = std.bytes.Bytes.new()
+    sql_b.push_str("INSERT INTO \"")
+    sql_b.push_str(col.name)
+    sql_b.push_str("\" (\"id\", \"created_at\", \"updated_at\"")
+    ph_b.push_str("VALUES (?, ?, ?")
+    let params: Vec<sql.Val> = [sql.text(id.clone()), sql.int(now), sql.int(now)]
+
+    for c in col.columns {
+        if parsed.get_view(c.name) is .Some(v) {
+            let sv = json_val_to_sql(v.clone(), c.col_type)?
+            sql_b.push_str(", \"")
+            sql_b.push_str(c.name)
+            sql_b.push_str("\"")
+            ph_b.push_str(", ?")
+            params.push(move sv)
+        } else if owner_col_opt is .Some(oc) && c.name == oc && row_owner is .Some(ro) {
+            sql_b.push_str(", \"")
+            sql_b.push_str(c.name)
+            sql_b.push_str("\"")
+            ph_b.push_str(", ?")
+            params.push(sql.text(ro.clone()))
+        } else if c.required && c.default_sql.is_none() {
+            fail bloodbase.core.BbError.Unprocessable("Missing required field: ${c.name}")
+        }
+    }
+    sql_b.push_str(") ")
+    sql_b.push_str(ph_b.to_str() ?? "")
+    sql_b.push_str(")")
+
+    let tx_id = try { sql.Db.begin(.Immediate)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to begin transaction")
+    }
+    let tx = sql.TxScope.In(tx_id)
+    let res = try {
+        let _ = sql.Db.run(tx, .Exec, sql_b.to_str() ?? "", params.view_of(), 0u64)?
+        let sel_sql = "SELECT ${select_columns_sql(col)} FROM \"${col.name}\" WHERE \"id\" = ?"
+        let out = sql.Db.run(tx, .Query, sel_sql, [sql.text(id.clone())], 0u64)?
+        let row_json = match out {
+            .Rows { rows } => {
+                if rows.items.is_empty() { "{}" } else { record_to_json(rows.columns.view_of(), rows.items[0], col) }
+            }
+            .Exec { .. } => "{}"
+        }
+        let seq = record_change(tx, col.name, "INSERT", id.clone(), .Some(row_json.clone()), row_owner)?
+        sql.Db.commit(tx_id)?
+        (move row_json, seq)
+    } catch {
+        _ => {
+            let _ = try { sql.Db.rollback(tx_id)?; true } catch { e => { let _ = e; false } }
+            fail bloodbase.core.BbError.BadRequest("Insert failed (constraint or type error)")
+        }
+    }
+    res
+}
+
+pub fn update_row(
+    col: bloodbase.core.CollectionDef,
+    ctx: bloodbase.core.AuthContext,
+    id: str,
+    body_json: str,
+) -> (str, i64)
+    needs { sql.Db, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    let rule = bloodbase.core.PolicyRule.parse(col.policies.update)?
+    let parsed = try {
+        std.json.Value.parse(body_json)?
+    } catch {
+        _ => fail bloodbase.core.BbError.Unprocessable("Invalid JSON body")
+    }
+    if !parsed.is_object() {
+        fail bloodbase.core.BbError.Unprocessable("JSON body must be an object")
+    }
+
+    let sel_sql = "SELECT ${select_columns_sql(col)} FROM \"${col.name}\" WHERE \"id\" = ?"
+    let existing = query_rows_dyn(.Auto, sel_sql.clone(), [sql.text(id.clone())])?
+    if existing.items.is_empty() {
+        fail bloodbase.core.BbError.NotFound("Row not found: ${id}")
+    }
+    let owner_col_opt: Option<str> = if rule is .Owner(oc) { .Some(oc.clone()) } else { .None }
+    let existing_owner: Option<str> = if owner_col_opt is .Some(oc) {
+        extract_owner_from_row(existing, oc)
+    } else {
+        .None
+    }
+    bloodbase.core.check_write(rule, ctx, existing_owner.clone())?
+
+    let now = bloodbase.auth.now_unix_secs()
+    let sql_b = std.bytes.Bytes.new()
+    sql_b.push_str("UPDATE \"")
+    sql_b.push_str(col.name)
+    sql_b.push_str("\" SET \"updated_at\" = ?")
+    let params: Vec<sql.Val> = [sql.int(now)]
+
+    for c in col.columns {
+        if parsed.get_view(c.name) is .Some(v) {
+            let sv = json_val_to_sql(v.clone(), c.col_type)?
+            sql_b.push_str(", \"")
+            sql_b.push_str(c.name)
+            sql_b.push_str("\" = ?")
+            params.push(move sv)
+        }
+    }
+    sql_b.push_str(" WHERE \"id\" = ?")
+    params.push(sql.text(id.clone()))
+
+    let tx_id = try { sql.Db.begin(.Immediate)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to begin transaction")
+    }
+    let tx = sql.TxScope.In(tx_id)
+    let res = try {
+        let _ = sql.Db.run(tx, .Exec, sql_b.to_str() ?? "", params.view_of(), 0u64)?
+        let out = sql.Db.run(tx, .Query, sel_sql, [sql.text(id.clone())], 0u64)?
+        let row_json = match out {
+            .Rows { rows } => {
+                if rows.items.is_empty() { "{}" } else { record_to_json(rows.columns.view_of(), rows.items[0], col) }
+            }
+            .Exec { .. } => "{}"
+        }
+        let seq = record_change(tx, col.name, "UPDATE", id.clone(), .Some(row_json.clone()), existing_owner)?
+        sql.Db.commit(tx_id)?
+        (move row_json, seq)
+    } catch {
+        _ => {
+            let _ = try { sql.Db.rollback(tx_id)?; true } catch { e => { let _ = e; false } }
+            fail bloodbase.core.BbError.BadRequest("Update failed")
+        }
+    }
+    res
+}
+
+pub fn delete_row(
+    col: bloodbase.core.CollectionDef,
+    ctx: bloodbase.core.AuthContext,
+    id: str,
+) -> i64
+    needs { sql.Db, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    let rule = bloodbase.core.PolicyRule.parse(col.policies.delete)?
+    let sel_sql = "SELECT ${select_columns_sql(col)} FROM \"${col.name}\" WHERE \"id\" = ?"
+    let existing = query_rows_dyn(.Auto, sel_sql, [sql.text(id.clone())])?
+    if existing.items.is_empty() {
+        fail bloodbase.core.BbError.NotFound("Row not found: ${id}")
+    }
+    let existing_owner: Option<str> = if rule is .Owner(oc) {
+        extract_owner_from_row(existing, oc)
+    } else {
+        .None
+    }
+    bloodbase.core.check_write(rule, ctx, existing_owner.clone())?
+
+    let del_sql = "DELETE FROM \"${col.name}\" WHERE \"id\" = ?"
+    let tx_id = try { sql.Db.begin(.Immediate)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to begin transaction")
+    }
+    let tx = sql.TxScope.In(tx_id)
+    let seq = try {
+        let _ = sql.Db.run(tx, .Exec, del_sql, [sql.text(id.clone())], 0u64)?
+        let s = record_change(tx, col.name, "DELETE", id.clone(), .None, existing_owner)?
+        sql.Db.commit(tx_id)?
+        s
+    } catch {
+        _ => {
+            let _ = try { sql.Db.rollback(tx_id)?; true } catch { e => { let _ = e; false } }
+            fail bloodbase.core.BbError.Internal("Delete failed")
+        }
+    }
+    seq
+}

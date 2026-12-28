@@ -40,16 +40,16 @@ Chaque phase doit passer `blood test`, `blood check` et `blood lint` avant de pa
   - [x] Tests d'intégration auth + passkeys sur `sql.sqlite.Memory` + `http.call`
 
 ## Phase 4 : API REST CRUD & Changelog
-- [ ] **4.1 Constructeur de requêtes sécurisé (`db/query.blood`)**
-  - [ ] Parser les query params (`limit`, `offset`, `order`, filtres `eq`, `neq`, `gt`, `lt`, `like`) avec validation stricte contre le schéma
-  - [ ] Exécuter `SELECT`, `INSERT`, `UPDATE`, `DELETE` paramétrés avec application des filtres RLS
-- [ ] **4.2 Journal des changements (`db/changelog.blood`)**
-  - [ ] Enregistrer chaque `INSERT`/`UPDATE`/`DELETE` dans `_bb_changelog` dans la même transaction SQLite
-  - [ ] Retourner le `seq` généré pour notifier le hub temps réel
-- [ ] **4.3 Handlers REST (`api/collections.blood`, `api/router.blood`)**
-  - [ ] Connecter `/health` et `/api/v1/collections/{table}` (`GET`, `GET /{id}`, `POST`, `PATCH /{id}`, `DELETE /{id}`)
-  - [ ] Validation des payloads JSON entrants contre les colonnes du schéma
-  - [ ] Tests CRUD complets avec politiques `Public`, `Authenticated`, `Owner`, `Deny`
+- [x] **4.1 Constructeur de requêtes sécurisé (`db/query.blood`)**
+  - [x] Parser les query params (`limit`, `offset`, `order`, filtres `eq`, `neq`, `gt`, `lt`, `like`) avec validation stricte contre le schéma
+  - [x] Exécuter `SELECT`, `INSERT`, `UPDATE`, `DELETE` paramétrés avec application des filtres RLS
+- [x] **4.2 Journal des changements (`db/changelog.blood`)**
+  - [x] Enregistrer chaque `INSERT`/`UPDATE`/`DELETE` dans `_bb_changelog` dans la même transaction SQLite
+  - [x] Retourner le `seq` généré pour notifier le hub temps réel
+- [x] **4.3 Handlers REST (`api/collections.blood`, `api/router.blood`)**
+  - [x] Connecter `/health` et `/api/v1/collections/{table}` (`GET`, `GET /{id}`, `POST`, `PATCH /{id}`, `DELETE /{id}`)
+  - [x] Validation des payloads JSON entrants contre les colonnes du schéma
+  - [x] Tests CRUD complets avec politiques `Public`, `Authenticated`, `Owner`, `Deny`
 
 ## Phase 5 : Live Sync (SSE & WebSocket)
 - [ ] **5.1 Hub de diffusion (`sync/hub.blood`)**
