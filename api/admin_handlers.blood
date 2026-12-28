@@ -1,0 +1,97 @@
+namespace bloodbase.api
+
+@derive(sql.Row)
+pub struct CountRow {
+    pub cnt: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AdminStats {
+    pub users: i64
+    pub passkeys: i64
+    pub changelog_entries: i64
+    pub storage_objects: i64
+    pub collections: u64
+    pub buckets: u64
+}
+
+fn require_admin(ctx: bloodbase.core.AuthContext) fails { bloodbase.core.BbError } {
+    if ctx.role == "service_role" || ctx.role == "admin" {
+        return
+    }
+    fail bloodbase.core.BbError.Forbidden("Admin or service_role required")
+}
+
+fn query_count(table: str) -> i64 needs { sql.Db } fails { bloodbase.core.BbError } {
+    let row = try {
+        sql.query_one<CountRow>("SELECT COUNT(*) AS cnt FROM ${table}", [])?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to count ${table}")
+    }
+    row.cnt
+}
+
+pub fn handle_admin_schema(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        require_admin(ctx)?
+        http.Response.json(200u16, schema)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_admin_stats(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        require_admin(ctx)?
+        let stats = AdminStats {
+            users: query_count("_bb_users")?
+            passkeys: query_count("_bb_passkeys")?
+            changelog_entries: query_count("_bb_changelog")?
+            storage_objects: query_count("_bb_storage_objects")?
+            collections: schema.collections.len()
+            buckets: schema.buckets.len()
+        }
+        http.Response.json(200u16, stats)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+test "admin endpoints require admin or service_role" {
+    let schema = bloodbase.core.SchemaDef {}
+    let secret = "test-jwt-secret-key-32-bytes-min!"
+
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BloodBaseApi(schema.clone(), "/storage", secret, "localhost") } {
+        bloodbase.db.migrate_schema(schema)?
+
+        let user_tok = bloodbase.auth.issue_token("u1", "authenticated", secret, 3600i64)?
+        let admin_tok = bloodbase.auth.issue_token("a1", "admin", secret, 3600i64)?
+
+        let denied = http.call(.Get, "/api/v1/admin/stats", "Authorization: Bearer ${user_tok}\r\n", "")
+        assert denied.status == 403u16
+
+        let ok_stats = http.call(.Get, "/api/v1/admin/stats", "Authorization: Bearer ${admin_tok}\r\n", "")
+        assert ok_stats.status == 200u16
+        let parsed = std.json.decode<AdminStats>(std.text.from_utf8_slice(ok_stats.body.as_bytes())?)?
+        assert parsed.users == 0i64
+
+        let ok_schema = http.call(.Get, "/api/v1/admin/schema", "Authorization: Bearer ${admin_tok}\r\n", "")
+        assert ok_schema.status == 200u16
+    }
+}

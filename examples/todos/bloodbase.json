@@ -1,0 +1,29 @@
+{
+  "collections": [
+    {
+      "name": "todos",
+      "columns": [
+        { "name": "title", "type": "text", "required": true },
+        { "name": "done", "type": "bool", "default_sql": "0" },
+        { "name": "owner_id", "type": "text", "required": true }
+      ],
+      "policies": {
+        "read": "owner:owner_id",
+        "insert": "owner:owner_id",
+        "update": "owner:owner_id",
+        "delete": "owner:owner_id"
+      }
+    }
+  ],
+  "buckets": [
+    {
+      "name": "attachments",
+      "max_bytes": 5242880,
+      "policies": {
+        "read": "owner:owner_id",
+        "insert": "authenticated",
+        "delete": "owner:owner_id"
+      }
+    }
+  ]
+}

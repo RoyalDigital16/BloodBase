@@ -73,9 +73,9 @@ Chaque phase doit passer `blood test`, `blood check` et `blood lint` avant de pa
   - [x] Tests unitaires et sécurité (rejet path traversal, vérification RLS)
 
 ## Phase 7 : Administration, Documentation finale & Release
-- [ ] **7.1 Endpoints Admin (`api/admin_handlers.blood`)**
-  - [ ] `GET /api/v1/admin/schema` et `GET /api/v1/admin/stats` (réservés `service_role` / `admin`)
-- [ ] **7.2 Finition & Benchmark**
-  - [ ] Exemple complet d'application (`examples/todos/`) avec `bloodbase.json`
-  - [ ] Mise à jour du `README.md` racine avec guide de démarrage rapide
-  - [ ] Vérification finale : `blood check`, `blood lint`, `blood test`, `blood build --opt`
+- [x] **7.1 Endpoints Admin (`api/admin_handlers.blood`)**
+  - [x] `GET /api/v1/admin/schema` et `GET /api/v1/admin/stats` (réservés `service_role` / `admin`)
+- [x] **7.2 Finition & Benchmark**
+  - [x] Exemple complet d'application (`examples/todos/`) avec `bloodbase.json`
+  - [x] Mise à jour du `README.md` racine avec guide de démarrage rapide
+  - [x] Vérification finale : `blood check`, `blood lint`, `blood test`, `blood build --release`

@@ -15,6 +15,8 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/v1/storage/{bucket}", 30u32)?
     b.add(.Get, "/api/v1/storage/{bucket}/{key}", 31u32)?
     b.add(.Delete, "/api/v1/storage/{bucket}/{key}", 32u32)?
+    b.add(.Get, "/api/v1/admin/schema", 40u32)?
+    b.add(.Get, "/api/v1/admin/stats", 41u32)?
 }
 
 pub fn dispatch_route(
@@ -40,6 +42,8 @@ pub fn dispatch_route(
         30u32 => bloodbase.storage.handle_storage_upload(req, schema, storage_dir, jwt_secret)
         31u32 => bloodbase.storage.handle_storage_download(req, schema, storage_dir, jwt_secret)
         32u32 => bloodbase.storage.handle_storage_delete(req, schema, storage_dir, jwt_secret)
+        40u32 => handle_admin_schema(req, schema, jwt_secret)
+        41u32 => handle_admin_stats(req, schema, jwt_secret)
         _ => bloodbase.auth.dispatch_auth_route(req, jwt_secret, rp_id)
     }
 }
