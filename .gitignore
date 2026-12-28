@@ -7,3 +7,6 @@
 *.o
 *.obj
 /bloodbase
+*.db
+*.db-wal
+*.db-shm

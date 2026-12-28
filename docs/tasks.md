@@ -17,14 +17,14 @@ Chaque phase doit passer `blood test`, `blood check` et `blood lint` avant de pa
   - [x] Implémenter la conversion `BbError -> http.Response` JSON standardisée
 
 ## Phase 2 : Schéma déclaratif, SQLite & Migrations
-- [ ] **2.1 Modèle de schéma (`core/schema.blood`)**
-  - [ ] Définir `ColumnType` (`Text`, `Int`, `Float`, `Bool`, `Timestamp`, `Json`), `ColumnDef`, `CollectionDef`, `SchemaDef`
-  - [ ] Valider les identifiants (tables/colonnes alphanumériques + `_`, rejet des noms réservés `_bb_*`)
-  - [ ] Tests unitaires + test `verify.property` sur le validateur d'identifiants
-- [ ] **2.2 Migrations système et applicatives (`db/migrate.blood`)**
-  - [ ] Créer les tables `_bb_users`, `_bb_api_keys`, `_bb_changelog`, `_bb_storage_objects`
-  - [ ] Générer et exécuter les `CREATE TABLE IF NOT EXISTS` pour chaque collection du schéma
-  - [ ] Tests d'idempotence sur `sql.sqlite.Memory`
+- [x] **2.1 Modèle de schéma (`core/schema.blood`)**
+  - [x] Définir `ColumnType` (`Text`, `Int`, `Float`, `Bool`, `Timestamp`, `Json`), `ColumnDef`, `CollectionDef`, `SchemaDef`
+  - [x] Valider les identifiants (tables/colonnes alphanumériques + `_`, rejet des noms réservés `_bb_*`)
+  - [x] Tests unitaires + test `verify.property` sur le validateur d'identifiants
+- [x] **2.2 Migrations système et applicatives (`db/migrate.blood`)**
+  - [x] Créer les tables `_bb_users`, `_bb_api_keys`, `_bb_changelog`, `_bb_storage_objects`
+  - [x] Générer et exécuter les `CREATE TABLE IF NOT EXISTS` pour chaque collection du schéma
+  - [x] Tests d'idempotence sur `sql.sqlite.Memory`
 
 ## Phase 3 : Moteur de politiques (RLS léger) & Auth
 - [ ] **3.1 Contexte d'authentification et politiques (`core/policy.blood`)**

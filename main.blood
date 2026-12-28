@@ -13,12 +13,21 @@ pub fn format_startup_error(msg: str) -> str {
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let banner = try {
         let cfg = bloodbase.config.Config.load("bloodbase.json")?
+        let schema = bloodbase.core.SchemaDef.load(cfg.schema_path)?
+        provide { std.sys.Clock.Live, sql.sqlite.Open(cfg.db_path, .{}) } {
+            bloodbase.db.migrate_schema(schema)?
+        }
         startup_banner(cfg)
     } catch {
-        std.sys.IoError { .. } => format_startup_error("I/O error reading config")
+        std.sys.IoError { .. } => format_startup_error("I/O error")
         std.Malformed { .. } => format_startup_error("Malformed config value")
         std.Overflow { .. } => format_startup_error("Port out of range")
-        std.json.Bad { .. } => format_startup_error("Invalid JSON in bloodbase.json")
+        std.json.Bad { .. } => format_startup_error("Invalid JSON")
+        bloodbase.core.BbError.BadRequest(m) => format_startup_error(m)
+        _ => {
+            std.sys.Stdio.eprintln("BloodBase startup error")
+            format_startup_error("Startup or database migration error")
+        }
     }
     std.sys.Stdio.write_out(banner)?
 }

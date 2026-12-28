@@ -1,0 +1,82 @@
+namespace bloodbase.db
+
+@derive(sql.Row)
+pub struct TableNameRow {
+    pub name: str
+}
+
+pub fn migrate_system() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(
+        "CREATE TABLE IF NOT EXISTS _bb_users (\n    id TEXT PRIMARY KEY,\n    email TEXT NOT NULL UNIQUE,\n    password_hash TEXT NOT NULL,\n    role TEXT NOT NULL DEFAULT 'authenticated',\n    created_at INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS _bb_api_keys (\n    id TEXT PRIMARY KEY,\n    name TEXT NOT NULL,\n    key_hash TEXT NOT NULL UNIQUE,\n    role TEXT NOT NULL,\n    created_at INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS _bb_changelog (\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    table_name TEXT NOT NULL,\n    op TEXT NOT NULL,\n    row_id TEXT NOT NULL,\n    row_json TEXT,\n    owner_id TEXT,\n    created_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_bb_changelog_table_seq ON _bb_changelog(table_name, seq);\nCREATE TABLE IF NOT EXISTS _bb_storage_objects (\n    id TEXT PRIMARY KEY,\n    bucket TEXT NOT NULL,\n    object_key TEXT NOT NULL,\n    owner_id TEXT,\n    content_type TEXT NOT NULL,\n    size_bytes INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    UNIQUE(bucket, object_key)\n);"
+    )?
+}
+
+pub fn build_create_table_sql(col: bloodbase.core.CollectionDef) -> str fails { bloodbase.core.BbError } {
+    if !bloodbase.core.is_valid_ident(col.name) || bloodbase.core.is_reserved_table_name(col.name) {
+        fail bloodbase.core.BbError.BadRequest("Invalid collection name: ${col.name}")
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("CREATE TABLE IF NOT EXISTS \"")
+    b.push_str(col.name)
+    b.push_str("\" (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL")
+    for c in col.columns {
+        if !bloodbase.core.is_valid_ident(c.name) || bloodbase.core.is_reserved_column_name(c.name) {
+            fail bloodbase.core.BbError.BadRequest("Invalid column name: ${c.name}")
+        }
+        b.push_str(", \"")
+        b.push_str(c.name)
+        b.push_str("\" ")
+        b.push_str(c.col_type.sql_type())
+        if c.required {
+            b.push_str(" NOT NULL")
+        }
+        if c.default_sql is .Some(d) {
+            if d.contains(";") || d.contains("--") {
+                fail bloodbase.core.BbError.BadRequest("Unsafe default_sql in column: ${c.name}")
+            }
+            b.push_str(" DEFAULT ")
+            b.push_str(d)
+        }
+    }
+    b.push_str(");")
+    b.to_str() ?? ""
+}
+
+pub fn migrate_schema(schema: bloodbase.core.SchemaDef) needs { sql.Db } fails { sql.Error, bloodbase.core.BbError } {
+    schema.validate()?
+    migrate_system()?
+    for c in schema.collections {
+        let ddl = build_create_table_sql(c)?
+        sql.exec_script(ddl)?
+    }
+}
+
+test "migrate system tables idempotent" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate_system()?
+        migrate_system()?
+        let rows = sql.query_as<TableNameRow>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '_bb_%' ORDER BY name",
+            [],
+        )?
+        assert rows.len() == 4
+        assert rows[0].name == "_bb_api_keys"
+        assert rows[1].name == "_bb_changelog"
+        assert rows[2].name == "_bb_storage_objects"
+        assert rows[3].name == "_bb_users"
+    }
+}
+
+test "migrate user collections idempotent" {
+    let raw = "{\"collections\":[{\"name\":\"todos\",\"columns\":[{\"name\":\"title\",\"type\":\"text\",\"required\":true},{\"name\":\"done\",\"type\":\"bool\",\"default_sql\":\"0\"}]}]}"
+    let schema = std.json.decode<bloodbase.core.SchemaDef>(raw)?
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate_schema(schema)?
+        migrate_schema(schema)?
+        let inserted = sql.exec(
+            "INSERT INTO todos(id, created_at, updated_at, title) VALUES(?, ?, ?, ?)",
+            [sql.text("t1"), sql.int(100), sql.int(100), sql.text("Write Phase 2")],
+        )?
+        assert inserted == 1
+    }
+}

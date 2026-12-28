@@ -1,0 +1,188 @@
+namespace bloodbase.core
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "lowercase")
+pub enum ColumnType {
+    Text,
+    Int,
+    Float,
+    Bool,
+    Timestamp,
+    Json,
+}
+
+pub fn ColumnType.sql_type(ct: ColumnType) -> str {
+    match ct {
+        .Text => "TEXT"
+        .Int => "INTEGER"
+        .Float => "REAL"
+        .Bool => "INTEGER"
+        .Timestamp => "INTEGER"
+        .Json => "TEXT"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ColumnDef {
+    pub name: str
+    @std.Json(rename: "type")
+    pub col_type: ColumnType
+    pub required: bool = false
+    pub default_sql: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PolicyConfig {
+    pub read: str = "deny"
+    pub insert: str = "deny"
+    pub update: str = "deny"
+    pub delete: str = "deny"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CollectionDef {
+    pub name: str
+    pub columns: Vec<ColumnDef> = []
+    pub policies: PolicyConfig = PolicyConfig {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SchemaDef {
+    pub collections: Vec<CollectionDef> = []
+}
+
+fn is_ascii_alpha_or_underscore(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn is_ascii_alnum_or_underscore(b: u8) -> bool {
+    is_ascii_alpha_or_underscore(b) || (b >= 48u8 && b <= 57u8)
+}
+
+pub fn is_valid_ident(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    if !is_ascii_alpha_or_underscore(s.byte(0u64)) {
+        return false
+    }
+    for i in 1u64..n {
+        if !is_ascii_alnum_or_underscore(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_reserved_table_name(s: str) -> bool {
+    s.starts_with("_bb_")
+}
+
+pub fn is_reserved_column_name(s: str) -> bool {
+    s == "id" || s == "created_at" || s == "updated_at"
+}
+
+pub fn SchemaDef.validate(schema: SchemaDef) fails { BbError } {
+    let seen_tables: Map<str, bool> = Map.new<str, bool>()
+    for col_def in schema.collections {
+        if !is_valid_ident(col_def.name) {
+            fail BbError.BadRequest("Invalid collection name: ${col_def.name}")
+        }
+        if is_reserved_table_name(col_def.name) {
+            fail BbError.BadRequest("Reserved collection prefix _bb_: ${col_def.name}")
+        }
+        if seen_tables.contains(col_def.name) {
+            fail BbError.BadRequest("Duplicate collection name: ${col_def.name}")
+        }
+        seen_tables.insert(col_def.name.clone(), true)
+
+        let seen_cols: Map<str, bool> = Map.new<str, bool>()
+        for c in col_def.columns {
+            if !is_valid_ident(c.name) {
+                fail BbError.BadRequest("Invalid column name '${c.name}' in '${col_def.name}'")
+            }
+            if is_reserved_column_name(c.name) {
+                fail BbError.BadRequest("Reserved column name '${c.name}' in '${col_def.name}'")
+            }
+            if seen_cols.contains(c.name) {
+                fail BbError.BadRequest("Duplicate column '${c.name}' in '${col_def.name}'")
+            }
+            seen_cols.insert(c.name.clone(), true)
+        }
+    }
+}
+
+pub fn SchemaDef.load(path: str) -> SchemaDef
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BbError }
+{
+    let schema = if std.sys.Fs.exists(path)? {
+        let raw = std.sys.Fs.read_text(path)?
+        std.json.decode<SchemaDef>(raw)?
+    } else {
+        SchemaDef {}
+    }
+    schema.validate()?
+    schema
+}
+
+test "valid and invalid identifiers" {
+    assert is_valid_ident("todos")
+    assert is_valid_ident("user_items_2")
+    assert !is_valid_ident("")
+    assert !is_valid_ident("1abc")
+    assert !is_valid_ident("bad-name")
+    assert !is_valid_ident("bad;drop")
+    assert is_reserved_table_name("_bb_users")
+    assert !is_reserved_table_name("users")
+    assert is_reserved_column_name("id")
+    assert is_reserved_column_name("created_at")
+    assert is_reserved_column_name("updated_at")
+}
+
+test "schema json decode and validate" {
+    let raw = "{\"collections\":[{\"name\":\"todos\",\"columns\":[{\"name\":\"title\",\"type\":\"text\",\"required\":true},{\"name\":\"done\",\"type\":\"bool\"}],\"policies\":{\"read\":\"authenticated\",\"insert\":\"owner:owner_id\"}}]}"
+    let schema = std.json.decode<SchemaDef>(raw)?
+    schema.validate()?
+    assert schema.collections.len() == 1
+    assert schema.collections[0].name == "todos"
+    assert schema.collections[0].columns[0].col_type == ColumnType.Text
+    assert schema.collections[0].columns[0].required
+    assert schema.collections[0].policies.read == "authenticated"
+    assert schema.collections[0].policies.delete == "deny"
+}
+
+test "schema rejects reserved table name" {
+    let schema = SchemaDef {
+        collections: [CollectionDef { name: "_bb_evil", columns: [], policies: PolicyConfig {} }]
+    }
+    let failed = try {
+        schema.validate()?
+        false
+    } catch {
+        BbError.BadRequest(_) => true
+        _ => ?
+    }
+    assert failed
+}
+
+test "property: is_valid_ident rejects non-ascii or leading digits" {
+    verify.property(seed: 42, trials: 200) { mut t =>
+        let len = t.uint_span(0u64, 12u64)
+        let b = std.bytes.Bytes.new()
+        for _ in 0u64..len {
+            let byte = t.uint_span(32u64, 126u64).to_u8()
+            b.push_byte(byte)
+        }
+        let s = b.to_str() ?? ""
+        let ok = is_valid_ident(s)
+        if s.len() == 0u64 {
+            !ok
+        } else {
+            let first = s.byte(0u64)
+            let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+            if !first_ok { !ok } else { true }
+        }
+    }
+}
