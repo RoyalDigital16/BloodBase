@@ -47,8 +47,16 @@ pub struct CollectionDef {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct BucketDef {
+    pub name: str
+    pub policies: PolicyConfig = PolicyConfig {}
+    pub max_bytes: u64 = 10485760u64
+}
+
+@derive(std.Json, Eq, Show)
 pub struct SchemaDef {
     pub collections: Vec<CollectionDef> = []
+    pub buckets: Vec<BucketDef> = []
 }
 
 fn is_ascii_alpha_or_underscore(b: u8) -> bool {

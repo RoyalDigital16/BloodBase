@@ -12,15 +12,19 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/v1/sync/stream", 20u32)?
     b.add(.Get, "/api/v1/sync/ws", 21u32)?
     b.add(.Post, "/api/v1/sync/ws", 22u32)?
+    b.add(.Post, "/api/v1/storage/{bucket}", 30u32)?
+    b.add(.Get, "/api/v1/storage/{bucket}/{key}", 31u32)?
+    b.add(.Delete, "/api/v1/storage/{bucket}/{key}", 32u32)?
 }
 
 pub fn dispatch_route(
     req: http.Request,
     schema: bloodbase.core.SchemaDef,
+    storage_dir: str,
     jwt_secret: str,
     rp_id: str,
 ) -> http.Response
-    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock }
 {
     match req.route_id() {
         100u32 => raw_json_response(200u16, "{\"status\":\"ok\"}")
@@ -33,22 +37,26 @@ pub fn dispatch_route(
         20u32 => bloodbase.sync.handle_sse_stream(req, schema, jwt_secret)
         21u32 => bloodbase.sync.handle_ws_upgrade(req, schema, jwt_secret)
         22u32 => bloodbase.sync.handle_ws_message(req, schema, jwt_secret)
+        30u32 => bloodbase.storage.handle_storage_upload(req, schema, storage_dir, jwt_secret)
+        31u32 => bloodbase.storage.handle_storage_download(req, schema, storage_dir, jwt_secret)
+        32u32 => bloodbase.storage.handle_storage_delete(req, schema, storage_dir, jwt_secret)
         _ => bloodbase.auth.dispatch_auth_route(req, jwt_secret, rp_id)
     }
 }
 
 pub layer BloodBaseApi(
     schema: bloodbase.core.SchemaDef,
+    storage_dir: str,
     jwt_secret: str,
     rp_id: str,
-): http.App needs { sql.Db, std.sys.Random, std.sys.Clock } {
+): http.App needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(ans) { return ans }
-        dispatch_route(req, schema, jwt_secret, rp_id)
+        dispatch_route(req, schema, storage_dir, jwt_secret, rp_id)
     }
 }
 
@@ -57,7 +65,7 @@ test "CRUD REST endpoints with Owner RLS and changelog" {
     let schema = std.json.decode<bloodbase.core.SchemaDef>(schema_json)?
     let secret = "test-jwt-secret-key-32-bytes-min!"
 
-    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, BloodBaseApi(schema.clone(), secret, "localhost") } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory, BloodBaseApi(schema.clone(), "/storage", secret, "localhost") } {
         bloodbase.db.migrate_schema(schema)?
 
         let tok_u1 = bloodbase.auth.issue_token("u1", "authenticated", secret, 3600i64)?

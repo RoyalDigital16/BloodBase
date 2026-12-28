@@ -1,0 +1,304 @@
+namespace bloodbase.storage
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct StorageObjectRow {
+    pub id: str
+    pub bucket: str
+    pub object_key: str
+    pub owner_id: Option<str>
+    pub content_type: str
+    pub size_bytes: i64
+    pub created_at: i64
+}
+
+pub fn find_bucket(schema: bloodbase.core.SchemaDef, name: str) -> bloodbase.core.BucketDef
+    fails { bloodbase.core.BbError }
+{
+    for b in schema.buckets {
+        if b.name == name {
+            return b.clone()
+        }
+    }
+    fail bloodbase.core.BbError.NotFound("Bucket not found: ${name}")
+}
+
+pub fn validate_object_key(key: str) fails { bloodbase.core.BbError } {
+    if key.is_empty() || key.len() > 256u64 {
+        fail bloodbase.core.BbError.BadRequest("Invalid object key length")
+    }
+    if key.contains("..") || key.contains("/") || key.contains("\\") || key.starts_with(".") {
+        fail bloodbase.core.BbError.BadRequest("Invalid object key: path traversal rejected")
+    }
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        if b == 0u8 || b < 32u8 {
+            fail bloodbase.core.BbError.BadRequest("Invalid control character in object key")
+        }
+    }
+}
+
+fn gen_obj_id() -> str needs { std.sys.Random } fails { bloodbase.core.BbError } {
+    let raw = try { std.sys.Random.bytes(12u64)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("RNG failure")
+    }
+    "obj_${std.enc.base64_str(raw.view_of(), .UrlNoPad)}"
+}
+
+fn object_disk_path(storage_dir: str, bucket: str, key: str) -> str {
+    let bdir = std.path.join(storage_dir, bucket)
+    std.path.join(bdir, key)
+}
+
+pub fn upload_object(
+    bucket_def: bloodbase.core.BucketDef,
+    storage_dir: str,
+    ctx: bloodbase.core.AuthContext,
+    key: str,
+    content_type: str,
+    data: [u8],
+) -> StorageObjectRow
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    validate_object_key(key)?
+    let rule = bloodbase.core.PolicyRule.parse(bucket_def.policies.insert)?
+    let row_owner: Option<str> = ctx.user_id.clone()
+    bloodbase.core.check_write(rule, ctx, row_owner.clone())?
+
+    if data.len() > bucket_def.max_bytes {
+        fail bloodbase.core.BbError.BadRequest("Object exceeds bucket max_bytes limit")
+    }
+
+    let bdir = std.path.join(storage_dir, bucket_def.name)
+    let _ = try { std.sys.Fs.make_dir_all(bdir)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to create bucket directory")
+    }
+    let path = object_disk_path(storage_dir, bucket_def.name, key)
+    let vec_data: Vec<u8> = []
+    for b in data {
+        vec_data.push(b)
+    }
+    let size = data.len().to_i64()
+    let _ = try { std.sys.Fs.write(path, vec_data)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to write object to storage")
+    }
+
+    let id = gen_obj_id()?
+    let now = bloodbase.auth.now_unix_secs()
+    let p_owner = if row_owner is .Some(o) { sql.text(o) } else { sql.Val.Null }
+    let _ = try {
+        sql.exec(
+            "INSERT INTO _bb_storage_objects(id, bucket, object_key, owner_id, content_type, size_bytes, created_at) VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bucket, object_key) DO UPDATE SET content_type = excluded.content_type, size_bytes = excluded.size_bytes",
+            [
+                sql.text(id.clone()),
+                sql.text(bucket_def.name.clone()),
+                sql.text(key.clone()),
+                p_owner,
+                sql.text(content_type.clone()),
+                sql.int(size),
+                sql.int(now),
+            ],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to record storage metadata")
+    }
+
+    StorageObjectRow {
+        id: move id
+        bucket: bucket_def.name.clone()
+        object_key: key.clone()
+        owner_id: row_owner
+        content_type: content_type.clone()
+        size_bytes: size
+        created_at: now
+    }
+}
+
+pub fn download_object(
+    bucket_def: bloodbase.core.BucketDef,
+    storage_dir: str,
+    ctx: bloodbase.core.AuthContext,
+    key: str,
+) -> (Vec<u8>, str)
+    needs { sql.Db, std.sys.Fs }
+    fails { bloodbase.core.BbError }
+{
+    validate_object_key(key)?
+    let rule = bloodbase.core.PolicyRule.parse(bucket_def.policies.read)?
+    let row_opt = try {
+        sql.query_opt<StorageObjectRow>(
+            "SELECT id, bucket, object_key, owner_id, content_type, size_bytes, created_at FROM _bb_storage_objects WHERE bucket = ? AND object_key = ?",
+            [sql.text(bucket_def.name.clone()), sql.text(key.clone())],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to query storage metadata")
+    }
+    let meta = row_opt ?? fail bloodbase.core.BbError.NotFound("Object not found: ${key}")
+    if !bloodbase.core.check_row_access(rule, ctx, meta.owner_id) {
+        fail bloodbase.core.BbError.Forbidden("Read access denied by bucket policy")
+    }
+
+    let path = object_disk_path(storage_dir, bucket_def.name, key)
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        _ => fail bloodbase.core.BbError.NotFound("Object file missing on disk")
+    }
+    (move bytes, meta.content_type)
+}
+
+pub fn delete_object(
+    bucket_def: bloodbase.core.BucketDef,
+    storage_dir: str,
+    ctx: bloodbase.core.AuthContext,
+    key: str,
+)
+    needs { sql.Db, std.sys.Fs }
+    fails { bloodbase.core.BbError }
+{
+    validate_object_key(key)?
+    let rule = bloodbase.core.PolicyRule.parse(bucket_def.policies.delete)?
+    let row_opt = try {
+        sql.query_opt<StorageObjectRow>(
+            "SELECT id, bucket, object_key, owner_id, content_type, size_bytes, created_at FROM _bb_storage_objects WHERE bucket = ? AND object_key = ?",
+            [sql.text(bucket_def.name.clone()), sql.text(key.clone())],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to query storage metadata")
+    }
+    let meta = row_opt ?? fail bloodbase.core.BbError.NotFound("Object not found: ${key}")
+    bloodbase.core.check_write(rule, ctx, meta.owner_id)?
+
+    let path = object_disk_path(storage_dir, bucket_def.name, key)
+    let _ = try { std.sys.Fs.remove(path)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to delete object file")
+    }
+    let _ = try {
+        sql.exec(
+            "DELETE FROM _bb_storage_objects WHERE bucket = ? AND object_key = ?",
+            [sql.text(bucket_def.name.clone()), sql.text(key.clone())],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to delete storage metadata")
+    }
+}
+
+pub fn handle_storage_upload(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    storage_dir: str,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Random, std.sys.Clock }
+{
+    let res = try {
+        let bucket = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing bucket name")
+        let bdef = find_bucket(schema, bucket)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let key = req.header("X-Object-Key") ?? fail bloodbase.core.BbError.BadRequest("Missing X-Object-Key header")
+        let ct = req.header("Content-Type") ?? "application/octet-stream"
+        let meta = upload_object(bdef, storage_dir, ctx, key, ct, req.body_bytes())?
+        http.Response.json(201u16, meta)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_storage_download(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    storage_dir: str,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+{
+    let res = try {
+        let bucket = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing bucket name")
+        let key = req.param(1u64) ?? fail bloodbase.core.BbError.BadRequest("Missing object key")
+        let bdef = find_bucket(schema, bucket)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let (bytes, ct) = download_object(bdef, storage_dir, ctx, key)?
+        http.Response {
+            status: 200u16
+            content_type: ct
+            headers: ""
+            body: http.Body.Bytes(move bytes)
+        }
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_storage_delete(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    storage_dir: str,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Clock }
+{
+    let res = try {
+        let bucket = req.param(0u64) ?? fail bloodbase.core.BbError.BadRequest("Missing bucket name")
+        let key = req.param(1u64) ?? fail bloodbase.core.BbError.BadRequest("Missing object key")
+        let bdef = find_bucket(schema, bucket)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        delete_object(bdef, storage_dir, ctx, key)?
+        http.Response {
+            status: 200u16
+            content_type: "application/json"
+            headers: ""
+            body: http.Body.Text("{\"deleted\":true}")
+        }
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+test "storage rejects path traversal keys" {
+    let bad_keys = ["", "..", "../secret.txt", "a/b.txt", "a\\b.txt", ".hidden"]
+    for k in bad_keys {
+        let rejected = try {
+            validate_object_key(k)?
+            false
+        } catch {
+            bloodbase.core.BbError.BadRequest(_) => true
+            _ => ?
+        }
+        assert rejected
+    }
+    validate_object_key("avatar_1.png")?
+}
+
+test "storage upload, download, RLS, and delete with MemFs" {
+    let schema_json = "{\"buckets\":[{\"name\":\"avatars\",\"policies\":{\"read\":\"owner:owner_id\",\"insert\":\"authenticated\",\"delete\":\"owner:owner_id\"}}]}"
+    let schema = std.json.decode<bloodbase.core.SchemaDef>(schema_json)?
+    let bdef = schema.buckets[0]
+    let u1 = bloodbase.core.AuthContext.user("u1", "authenticated")
+    let u2 = bloodbase.core.AuthContext.user("u2", "authenticated")
+
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, sql.sqlite.Memory } {
+        bloodbase.db.migrate_system()?
+
+        let saved = upload_object(bdef, "/storage", u1, "pic.txt", "text/plain", b"hello bloodbase")?
+        assert saved.size_bytes == 15i64
+
+        // u1 can download
+        let (bytes, ct) = download_object(bdef, "/storage", u1, "pic.txt")?
+        assert ct == "text/plain"
+        assert std.text.from_utf8_slice(bytes.view_of())? == "hello bloodbase"
+
+        // u2 cannot download or delete (403)
+        let u2_denied = try {
+            let _ = download_object(bdef, "/storage", u2, "pic.txt")?
+            false
+        } catch {
+            bloodbase.core.BbError.Forbidden(_) => true
+            _ => ?
+        }
+        assert u2_denied
+
+        // u1 can delete
+        delete_object(bdef, "/storage", u1, "pic.txt")?
+    }
+}

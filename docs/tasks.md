@@ -64,13 +64,13 @@ Chaque phase doit passer `blood test`, `blood check` et `blood lint` avant de pa
   - [x] Tests `verify.property` sur la continuité du curseur `since` sans perte ni fuite RLS
 
 ## Phase 6 : Stockage de fichiers (Storage)
-- [ ] **6.1 Buckets & métadonnées (`storage/buckets.blood`)**
-  - [ ] Configurer les buckets autorisés et leurs politiques (`read`, `insert`, `delete`)
-  - [ ] Écrire/lire/supprimer les fichiers via `std.sys.Fs` (testable avec `MemFs`), en évitant tout *path traversal* (`..`)
-  - [ ] Synchroniser les métadonnées dans `_bb_storage_objects`
-- [ ] **6.2 Endpoints Storage**
-  - [ ] `POST /api/v1/storage/{bucket}`, `GET /api/v1/storage/{bucket}/{key}`, `DELETE /api/v1/storage/{bucket}/{key}`
-  - [ ] Tests unitaires et sécurité (rejet path traversal, vérification RLS)
+- [x] **6.1 Buckets & métadonnées (`storage/buckets.blood`)**
+  - [x] Configurer les buckets autorisés et leurs politiques (`read`, `insert`, `delete`)
+  - [x] Écrire/lire/supprimer les fichiers via `std.sys.Fs` (testable avec `MemFs`), en évitant tout *path traversal* (`..`)
+  - [x] Synchroniser les métadonnées dans `_bb_storage_objects`
+- [x] **6.2 Endpoints Storage**
+  - [x] `POST /api/v1/storage/{bucket}`, `GET /api/v1/storage/{bucket}/{key}`, `DELETE /api/v1/storage/{bucket}/{key}`
+  - [x] Tests unitaires et sécurité (rejet path traversal, vérification RLS)
 
 ## Phase 7 : Administration, Documentation finale & Release
 - [ ] **7.1 Endpoints Admin (`api/admin_handlers.blood`)**

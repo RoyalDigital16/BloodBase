@@ -34,7 +34,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, st
             bloodbase.db.migrate_schema(schema)?
             if serve {
                 std.sys.Stdio.eprintln("BloodBase listening on http://127.0.0.1:${cfg.port}")
-                provide { std.tasks.PoolTasks, bloodbase.api.BloodBaseApi(schema, cfg.jwt_secret, cfg.rp_id) } {
+                provide { std.tasks.PoolTasks, bloodbase.api.BloodBaseApi(schema, cfg.storage_dir, cfg.jwt_secret, cfg.rp_id) } {
                     http.serve(cfg.port)?
                 }
             }
