@@ -8,6 +8,7 @@ pub struct Config {
     pub storage_dir: str = "./storage"
     pub jwt_secret: str = "dev-insecure-change-me"
     pub schema_path: str = "bloodbase.json"
+    pub rp_id: str = "localhost"
 }
 
 pub fn Config.default() -> Config {

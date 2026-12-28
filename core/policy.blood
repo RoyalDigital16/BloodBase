@@ -1,0 +1,165 @@
+namespace bloodbase.core
+
+@derive(Eq, Show)
+pub struct AuthContext {
+    pub user_id: Option<str>
+    pub role: str
+}
+
+pub fn AuthContext.anon() -> AuthContext {
+    AuthContext { user_id: .None, role: "anon" }
+}
+
+pub fn AuthContext.user(id: str, role: str) -> AuthContext {
+    AuthContext { user_id: .Some(id.clone()), role: role.clone() }
+}
+
+pub fn AuthContext.service_role() -> AuthContext {
+    AuthContext { user_id: .None, role: "service_role" }
+}
+
+pub fn AuthContext.is_authenticated(ctx: AuthContext) -> bool {
+    ctx.user_id.is_some()
+}
+
+pub fn AuthContext.is_service_role(ctx: AuthContext) -> bool {
+    ctx.role == "service_role"
+}
+
+@derive(Eq, Show)
+pub enum PolicyRule {
+    Deny,
+    Public,
+    Authenticated,
+    Owner(str),
+    Role(str),
+}
+
+pub fn PolicyRule.parse(raw: str) -> PolicyRule fails { BbError } {
+    if raw == "" || raw == "deny" {
+        return .Deny
+    }
+    if raw == "public" {
+        return .Public
+    }
+    if raw == "authenticated" {
+        return .Authenticated
+    }
+    if raw.starts_with("owner:") {
+        let col = raw[6u64..raw.len()].clone()
+        if !is_valid_ident(col) {
+            fail BbError.BadRequest("Invalid owner column in policy: ${col}")
+        }
+        return .Owner(move col)
+    }
+    if raw.starts_with("role:") {
+        let role_name = raw[5u64..raw.len()].clone()
+        if role_name.is_empty() {
+            fail BbError.BadRequest("Empty role in policy")
+        }
+        return .Role(move role_name)
+    }
+    fail BbError.BadRequest("Unknown policy rule: ${raw}")
+}
+
+@derive(Eq, Show)
+pub enum ReadFilter {
+    AllowAll,
+    DenyAll,
+    EqualsCol(str, str),
+}
+
+pub fn evaluate_read(rule: PolicyRule, ctx: AuthContext) -> ReadFilter {
+    if ctx.is_service_role() {
+        return .AllowAll
+    }
+    match rule {
+        .Deny => .DenyAll
+        .Public => .AllowAll
+        .Authenticated => {
+            if ctx.is_authenticated() { .AllowAll } else { .DenyAll }
+        }
+        .Owner(col) => {
+            if ctx.user_id is .Some(uid) {
+                .EqualsCol(col.clone(), uid.clone())
+            } else {
+                .DenyAll
+            }
+        }
+        .Role(req) => {
+            if ctx.role == req { .AllowAll } else { .DenyAll }
+        }
+    }
+}
+
+pub fn check_row_access(rule: PolicyRule, ctx: AuthContext, row_owner: Option<str>) -> bool {
+    if ctx.is_service_role() {
+        return true
+    }
+    match rule {
+        .Deny => false
+        .Public => true
+        .Authenticated => ctx.is_authenticated()
+        .Owner(_) => {
+            if ctx.user_id is .Some(uid) {
+                if row_owner is .Some(oid) {
+                    uid == oid
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        .Role(req) => ctx.role == req
+    }
+}
+
+pub fn check_write(rule: PolicyRule, ctx: AuthContext, row_owner: Option<str>) fails { BbError } {
+    if !check_row_access(rule, ctx, row_owner) {
+        fail BbError.Forbidden("Access denied by table policy")
+    }
+}
+
+test "policy parse and fail-closed default" {
+    assert PolicyRule.parse("")? == PolicyRule.Deny
+    assert PolicyRule.parse("deny")? == PolicyRule.Deny
+    assert PolicyRule.parse("public")? == PolicyRule.Public
+    assert PolicyRule.parse("authenticated")? == PolicyRule.Authenticated
+    assert PolicyRule.parse("owner:owner_id")? == PolicyRule.Owner("owner_id")
+    assert PolicyRule.parse("role:admin")? == PolicyRule.Role("admin")
+}
+
+test "policy evaluate_read and service_role bypass" {
+    let anon = AuthContext.anon()
+    let user = AuthContext.user("u1", "authenticated")
+    let svc = AuthContext.service_role()
+
+    assert evaluate_read(.Deny, user) == .DenyAll
+    assert evaluate_read(.Deny, svc) == .AllowAll
+    assert evaluate_read(.Public, anon) == .AllowAll
+    assert evaluate_read(.Authenticated, anon) == .DenyAll
+    assert evaluate_read(.Authenticated, user) == .AllowAll
+    assert evaluate_read(.Owner("owner_id"), anon) == .DenyAll
+    assert evaluate_read(.Owner("owner_id"), user) == .EqualsCol("owner_id", "u1")
+}
+
+test "policy owner isolation" {
+    let u1 = AuthContext.user("u1", "authenticated")
+    let rule = PolicyRule.Owner("owner_id")
+    assert check_row_access(rule, u1, .Some("u1"))
+    assert !check_row_access(rule, u1, .Some("u2"))
+    assert !check_row_access(rule, u1, .None)
+    assert !check_row_access(rule, AuthContext.anon(), .Some("u1"))
+}
+
+test "property: owner policy never grants access to another user" {
+    verify.property(seed: 101, trials: 200) { mut t =>
+        let a = t.uint_span(1u64, 50u64)
+        let b = t.uint_span(1u64, 50u64)
+        let ctx = AuthContext.user("user_${a}", "authenticated")
+        let row_owner: Option<str> = .Some("user_${b}")
+        let allowed = check_row_access(.Owner("owner_id"), ctx, row_owner)
+        allowed == (a == b)
+    }
+}

@@ -69,7 +69,13 @@ pub fn BbError.to_json(e: BbError) -> str {
 }
 
 pub fn BbError.to_http_response(e: BbError) -> http.Response {
-    http.Response.json(e.status_code(), e.to_json())
+    let env = ErrorEnvelope {
+        error: ErrorDetail {
+            code: e.error_code()
+            message: e.message()
+        }
+    }
+    http.Response.json(e.status_code(), env)
 }
 
 test "error status codes and json format" {

@@ -1,0 +1,335 @@
+namespace bloodbase.auth
+
+@derive(sql.Row)
+pub struct UserRow {
+    pub id: str
+    pub email: str
+    pub password_hash: str
+    pub role: str
+    pub created_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UserPublic {
+    pub id: str
+    pub email: str
+    pub role: str
+    pub created_at: i64
+}
+
+@derive(std.Json)
+pub struct SignupRequest {
+    pub email: str
+    pub password: str
+}
+
+@derive(std.Json)
+pub struct LoginRequest {
+    pub email: str
+    pub password: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AuthResponse {
+    pub token: str
+    pub user: UserPublic
+}
+
+fn user_to_public(u: UserRow) -> UserPublic {
+    UserPublic {
+        id: u.id.clone()
+        email: u.email.clone()
+        role: u.role.clone()
+        created_at: u.created_at
+    }
+}
+
+fn json_ok<T: std.Json>(status: u16, val: T) -> http.Response {
+    http.Response.json(status, val)
+}
+
+fn decode_body<T: std.Json>(req: http.Request) -> T fails { bloodbase.core.BbError } {
+    let raw = try {
+        std.text.from_utf8_slice(req.body_bytes())?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Request body must be valid UTF-8")
+    }
+    try {
+        std.json.decode<T>(raw)?
+    } catch {
+        _ => fail bloodbase.core.BbError.Unprocessable("Invalid JSON payload")
+    }
+}
+
+pub fn handle_signup(req: http.Request, jwt_secret: str) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    let res = try {
+        let body = decode_body<SignupRequest>(req)?
+        if !body.email.contains("@") || body.email.len() < 3u64 {
+            fail bloodbase.core.BbError.BadRequest("Invalid email address")
+        }
+        if body.password.len() < 8u64 {
+            fail bloodbase.core.BbError.BadRequest("Password must be at least 8 characters")
+        }
+
+        let pw_hash = try {
+            hash_password(body.password)?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Failed to hash password")
+        }
+        let id_bytes = try { std.sys.Random.bytes(16u64)? } catch {
+            _ => fail bloodbase.core.BbError.Internal("RNG failure")
+        }
+        let uid = "usr_${std.enc.base64_str(id_bytes.view_of(), .UrlNoPad)}"
+        let now = now_unix_secs()
+
+        let _ = try {
+            sql.exec(
+                "INSERT INTO _bb_users(id, email, password_hash, role, created_at) VALUES(?, ?, ?, ?, ?)",
+                [
+                    sql.text(uid.clone()),
+                    sql.text(body.email.clone()),
+                    sql.text(pw_hash),
+                    sql.text("authenticated"),
+                    sql.int(now),
+                ],
+            )?
+        } catch {
+            _ => fail bloodbase.core.BbError.Conflict("Email already registered")
+        }
+
+        let token = try {
+            issue_token(uid, "authenticated", jwt_secret, 86400i64)?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Failed to issue JWT")
+        }
+
+        json_ok<AuthResponse>(201u16, AuthResponse {
+            token: move token
+            user: UserPublic {
+                id: move uid
+                email: body.email
+                role: "authenticated"
+                created_at: now
+            }
+        })
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_login(req: http.Request, jwt_secret: str) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let body = decode_body<LoginRequest>(req)?
+        let user_opt = try {
+            sql.query_opt<UserRow>(
+                "SELECT id, email, password_hash, role, created_at FROM _bb_users WHERE email = ?",
+                [sql.text(body.email)],
+            )?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Database error during login")
+        }
+        let user = user_opt ?? fail bloodbase.core.BbError.Unauthorized("Invalid credentials")
+        if !verify_password(body.password, user.password_hash) {
+            fail bloodbase.core.BbError.Unauthorized("Invalid credentials")
+        }
+        let token = try {
+            issue_token(user.id, user.role, jwt_secret, 86400i64)?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Failed to issue JWT")
+        }
+        json_ok<AuthResponse>(200u16, AuthResponse {
+            token: move token
+            user: user_to_public(user)
+        })
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_me(req: http.Request, jwt_secret: str) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let ctx = resolve_auth(req, jwt_secret)?
+        let uid = require_authenticated(ctx)?
+        let user_opt = try {
+            sql.query_opt<UserRow>(
+                "SELECT id, email, password_hash, role, created_at FROM _bb_users WHERE id = ?",
+                [sql.text(uid)],
+            )?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Database error loading profile")
+        }
+        let user = user_opt ?? fail bloodbase.core.BbError.NotFound("User not found")
+        json_ok<UserPublic>(200u16, user_to_public(user))
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_passkey_register_begin(req: http.Request, jwt_secret: str, rp_id: str) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    let res = try {
+        let ctx = resolve_auth(req, jwt_secret)?
+        let uid = require_authenticated(ctx)?
+        let user_opt = try {
+            sql.query_opt<UserRow>(
+                "SELECT id, email, password_hash, role, created_at FROM _bb_users WHERE id = ?",
+                [sql.text(uid)],
+            )?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Database error")
+        }
+        let user = user_opt ?? fail bloodbase.core.BbError.NotFound("User not found")
+        let opts = begin_passkey_registration(user.id, user.email, rp_id)?
+        json_ok<PasskeyRegisterOptions>(200u16, opts)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_passkey_register_finish(req: http.Request, jwt_secret: str, rp_id: str) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    let res = try {
+        let ctx = resolve_auth(req, jwt_secret)?
+        let uid = require_authenticated(ctx)?
+        let body = decode_body<PasskeyRegisterFinish>(req)?
+        let saved = finish_passkey_registration(uid, body, rp_id)?
+        json_ok<PasskeyRecord>(201u16, saved)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_passkey_login_begin(rp_id: str) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    let res = try {
+        let opts = begin_passkey_login(rp_id)?
+        json_ok<PasskeyLoginOptions>(200u16, opts)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_passkey_login_finish(req: http.Request, jwt_secret: str, rp_id: str) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let body = decode_body<PasskeyLoginFinish>(req)?
+        let pk = finish_passkey_login(body, rp_id)?
+        let user_opt = try {
+            sql.query_opt<UserRow>(
+                "SELECT id, email, password_hash, role, created_at FROM _bb_users WHERE id = ?",
+                [sql.text(pk.user_id)],
+            )?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Database error")
+        }
+        let user = user_opt ?? fail bloodbase.core.BbError.Unauthorized("User account no longer exists")
+        let token = try {
+            issue_token(user.id, user.role, jwt_secret, 86400i64)?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Failed to issue JWT")
+        }
+        json_ok<AuthResponse>(200u16, AuthResponse {
+            token: move token
+            user: user_to_public(user)
+        })
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn dispatch_auth_route(req: http.Request, jwt_secret: str, rp_id: str) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+{
+    match req.route_id() {
+        1u32 => handle_signup(req, jwt_secret)
+        2u32 => handle_login(req, jwt_secret)
+        3u32 => handle_me(req, jwt_secret)
+        4u32 => handle_passkey_register_begin(req, jwt_secret, rp_id)
+        5u32 => handle_passkey_register_finish(req, jwt_secret, rp_id)
+        6u32 => handle_passkey_login_begin(rp_id)
+        7u32 => handle_passkey_login_finish(req, jwt_secret, rp_id)
+        _ => bloodbase.core.BbError.NotFound("Auth route not found").to_http_response()
+    }
+}
+
+pub fn register_auth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/api/v1/auth/signup", 1u32)?
+    b.add(.Post, "/api/v1/auth/login", 2u32)?
+    b.add(.Get, "/api/v1/auth/me", 3u32)?
+    b.add(.Post, "/api/v1/auth/passkey/register/begin", 4u32)?
+    b.add(.Post, "/api/v1/auth/passkey/register/finish", 5u32)?
+    b.add(.Post, "/api/v1/auth/passkey/login/begin", 6u32)?
+    b.add(.Post, "/api/v1/auth/passkey/login/finish", 7u32)?
+}
+
+layer TestAuthApp: http.App needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_auth_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) { return ans }
+        dispatch_auth_route(req, "test-jwt-secret-key-32-bytes-min!", "localhost")
+    }
+}
+
+test "auth HTTP signup, login, and me roundtrip" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, TestAuthApp } {
+        bloodbase.db.migrate_system()?
+
+        let signup_res = http.call(
+            .Post,
+            "/api/v1/auth/signup",
+            "",
+            "{\"email\":\"ada@blood.dev\",\"password\":\"supersecret123\"}",
+        )
+        assert signup_res.status == 201u16
+        let signup_body = std.text.from_utf8_slice(signup_res.body.as_bytes())?
+        let auth_ok = std.json.decode<AuthResponse>(signup_body)?
+        assert auth_ok.user.email == "ada@blood.dev"
+
+        let me_res = http.call(
+            .Get,
+            "/api/v1/auth/me",
+            "Authorization: Bearer ${auth_ok.token}\r\n",
+            "",
+        )
+        assert me_res.status == 200u16
+        let me_body = std.text.from_utf8_slice(me_res.body.as_bytes())?
+        let me = std.json.decode<UserPublic>(me_body)?
+        assert me.id == auth_ok.user.id
+
+        let bad_login = http.call(
+            .Post,
+            "/api/v1/auth/login",
+            "",
+            "{\"email\":\"ada@blood.dev\",\"password\":\"wrongpass\"}",
+        )
+        assert bad_login.status == 401u16
+
+        let good_login = http.call(
+            .Post,
+            "/api/v1/auth/login",
+            "",
+            "{\"email\":\"ada@blood.dev\",\"password\":\"supersecret123\"}",
+        )
+        assert good_login.status == 200u16
+    }
+}

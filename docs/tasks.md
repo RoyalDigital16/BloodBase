@@ -27,16 +27,17 @@ Chaque phase doit passer `blood test`, `blood check` et `blood lint` avant de pa
   - [x] Tests d'idempotence sur `sql.sqlite.Memory`
 
 ## Phase 3 : Moteur de politiques (RLS léger) & Auth
-- [ ] **3.1 Contexte d'authentification et politiques (`core/policy.blood`)**
-  - [ ] Définir `AuthContext { user_id: Option<str>, role: str }` et `PolicyRule` (`Deny`, `Public`, `Authenticated`, `Owner(str)`, `Role(str)`)
-  - [ ] Implémenter `can_insert`, `can_update`, `can_delete` et `read_filter_sql` (fail-closed par défaut, bypass `service_role`)
-  - [ ] Tests unitaires et propriété `verify.property` vérifiant l'isolation entre utilisateurs
-- [ ] **3.2 Service Auth & JWT (`auth/password.blood`, `auth/token.blood`, `auth/middleware.blood`)**
-  - [ ] Service `PasswordHasher` : génération de sel aléatoire + hashage + vérification temps constant
-  - [ ] Service `TokenProvider` : émission et vérification JWT HS256 via `pkg/jwt`
-  - [ ] Middleware HTTP : extraction `Authorization: Bearer` et `X-Api-Key`
-  - [ ] Handlers `/api/v1/auth/signup`, `/api/v1/auth/login`, `/api/v1/auth/me`
-  - [ ] Tests d'intégration auth sur `sql.sqlite.Memory` + `http.Call.Loopback`
+- [x] **3.1 Contexte d'authentification et politiques (`core/policy.blood`)**
+  - [x] Définir `AuthContext { user_id: Option<str>, role: str }` et `PolicyRule` (`Deny`, `Public`, `Authenticated`, `Owner(str)`, `Role(str)`)
+  - [x] Implémenter `can_insert`, `can_update`, `can_delete` et `read_filter_sql` (fail-closed par défaut, bypass `service_role`)
+  - [x] Tests unitaires et propriété `verify.property` vérifiant l'isolation entre utilisateurs
+- [x] **3.2 Service Auth, JWT & Passkeys (`auth/password.blood`, `auth/token.blood`, `auth/middleware.blood`, `auth/passkey.blood`, `auth/handlers.blood`)**
+  - [x] Hashage Argon2id + sel aléatoire + vérification temps constant (`ct_eq`)
+  - [x] Émission et vérification JWT HS256 via `pkg/jwt`
+  - [x] Middleware HTTP : extraction `Authorization: Bearer` et `X-Api-Key`
+  - [x] Handlers `/api/v1/auth/signup`, `/api/v1/auth/login`, `/api/v1/auth/me`
+  - [x] Gestion des **Passkeys** (WebAuthn Ed25519 / COSE `-8` EdDSA : challenges à usage unique, vérification `rpIdHash`, flag `UP`, `sign_count` et signature `ed25519_verify_bytes`)
+  - [x] Tests d'intégration auth + passkeys sur `sql.sqlite.Memory` + `http.call`
 
 ## Phase 4 : API REST CRUD & Changelog
 - [ ] **4.1 Constructeur de requêtes sécurisé (`db/query.blood`)**

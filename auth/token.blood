@@ -1,0 +1,51 @@
+namespace bloodbase.auth
+
+@derive(std.Json, Eq, Show)
+pub struct TokenClaims {
+    pub sub: str
+    pub role: str
+    pub exp: i64
+}
+
+pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000i64
+}
+
+pub fn issue_token(user_id: str, role: str, secret: str, ttl_secs: i64) -> str
+    needs { std.sys.Clock }
+    fails { jwt.Error }
+{
+    let now = now_unix_secs()
+    let key = jwt.SigningKey.hs256(std.bytes.of_str(secret).view_of())?
+    let header = jwt.Header.new(key.algorithm())
+    let claims = TokenClaims {
+        sub: user_id.clone()
+        role: role.clone()
+        exp: now + ttl_secs
+    }
+    jwt.sign_typed<TokenClaims>(header, claims, key)?
+}
+
+pub fn verify_token(token: str, secret: str) -> TokenClaims
+    needs { std.sys.Clock }
+    fails { jwt.Error }
+{
+    let now = now_unix_secs()
+    let key = jwt.VerifyingKey.hs256(std.bytes.of_str(secret).view_of())?
+    let val = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(key.algorithm())
+        now: now
+    }
+    let parsed = jwt.verify_typed<TokenClaims>(token, key, val)?
+    parsed.payload
+}
+
+test "jwt issue and verify roundtrip" {
+    let secret = "bloodbase-super-secret-signing-key-32b"
+    provide { std.sys.Clock.Live } {
+        let tok = issue_token("user_123", "authenticated", secret, 3600i64)?
+        let claims = verify_token(tok, secret)?
+        assert claims.sub == "user_123"
+        assert claims.role == "authenticated"
+    }
+}

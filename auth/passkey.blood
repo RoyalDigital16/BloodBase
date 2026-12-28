@@ -1,0 +1,390 @@
+namespace bloodbase.auth
+
+@derive(std.Json, Eq, Show)
+pub struct PasskeyRegisterOptions {
+    pub challenge: str
+    pub rp_id: str
+    pub user_id: str
+    pub email: str
+    pub alg: i64 = -8
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PasskeyRegisterFinish {
+    pub credential_id: str
+    pub public_key_hex: str
+    pub client_data_json_b64: str
+    pub label: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PasskeyLoginOptions {
+    pub challenge: str
+    pub rp_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PasskeyLoginFinish {
+    pub credential_id: str
+    pub client_data_json_b64: str
+    pub authenticator_data_b64: str
+    pub signature_b64: str
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct PasskeyRecord {
+    pub id: str
+    pub user_id: str
+    pub credential_id: str
+    pub public_key_hex: str
+    pub alg: i64
+    pub sign_count: i64
+    pub label: str
+    pub created_at: i64
+}
+
+@derive(sql.Row)
+pub struct ChallengeRow {
+    pub challenge: str
+    pub user_id: Option<str>
+    pub purpose: str
+    pub expires_at: i64
+}
+
+@derive(std.Json)
+pub struct ClientData {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub challenge: str
+    pub origin: str
+}
+
+fn gen_random_id(n_bytes: u64) -> str
+    needs { std.sys.Random }
+    fails { bloodbase.core.BbError }
+{
+    let raw = try { std.sys.Random.bytes(n_bytes)? } catch {
+        _ => fail bloodbase.core.BbError.Internal("RNG failure")
+    }
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+fn consume_challenge(challenge: str, expected_purpose: str, expected_user: Option<str>)
+    needs { sql.Db, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    let now = now_unix_secs()
+    let row_opt = try {
+        sql.query_opt<ChallengeRow>(
+            "SELECT challenge, user_id, purpose, expires_at FROM _bb_challenges WHERE challenge = ?",
+            [sql.text(challenge.clone())],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to read challenge")
+    }
+    let row = row_opt ?? fail bloodbase.core.BbError.Unauthorized("Invalid or unknown passkey challenge")
+    let _ = try {
+        sql.exec("DELETE FROM _bb_challenges WHERE challenge = ?", [sql.text(challenge.clone())])?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to consume challenge")
+    }
+    if row.purpose != expected_purpose {
+        fail bloodbase.core.BbError.Unauthorized("Challenge purpose mismatch")
+    }
+    if row.expires_at < now {
+        fail bloodbase.core.BbError.Unauthorized("Passkey challenge expired")
+    }
+    if expected_user is .Some(uid) {
+        if row.user_id is .Some(ruid) {
+            if ruid != uid {
+                fail bloodbase.core.BbError.Unauthorized("Challenge user mismatch")
+            }
+        } else {
+            fail bloodbase.core.BbError.Unauthorized("Challenge missing user")
+        }
+    }
+}
+
+fn decode_client_data(b64: str) -> (ClientData, Vec<u8>) fails { bloodbase.core.BbError } {
+    let raw = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .UrlNoPad)?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Invalid base64url clientDataJSON")
+    }
+    let s = try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("clientDataJSON is not UTF-8")
+    }
+    let cd = try {
+        std.json.decode<ClientData>(s)?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Malformed clientDataJSON")
+    }
+    (cd, move raw)
+}
+
+fn read_u32_be(bytes: [u8], offset: u64) -> i64 {
+    let b0 = bytes[offset].to_i64()
+    let b1 = bytes[offset + 1u64].to_i64()
+    let b2 = bytes[offset + 2u64].to_i64()
+    let b3 = bytes[offset + 3u64].to_i64()
+    (b0 * 16777216i64) + (b1 * 65536i64) + (b2 * 256i64) + b3
+}
+
+pub fn begin_passkey_registration(user_id: str, email: str, rp_id: str) -> PasskeyRegisterOptions
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    let challenge = gen_random_id(32u64)?
+    let exp = now_unix_secs() + 300i64
+    let _ = try {
+        sql.exec(
+            "INSERT INTO _bb_challenges(challenge, user_id, purpose, expires_at) VALUES(?, ?, ?, ?)",
+            [sql.text(challenge.clone()), sql.text(user_id.clone()), sql.text("register"), sql.int(exp)],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to store challenge")
+    }
+    PasskeyRegisterOptions {
+        challenge: move challenge
+        rp_id: rp_id.clone()
+        user_id: user_id.clone()
+        email: email.clone()
+        alg: -8i64
+    }
+}
+
+pub fn finish_passkey_registration(user_id: str, req: PasskeyRegisterFinish, rp_id: str) -> PasskeyRecord
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    let (cd, _) = decode_client_data(req.client_data_json_b64)?
+    if cd.kind != "webauthn.create" {
+        fail bloodbase.core.BbError.BadRequest("Expected webauthn.create clientData type")
+    }
+    if !cd.origin.contains(rp_id) {
+        fail bloodbase.core.BbError.Unauthorized("Origin does not match rp_id")
+    }
+    consume_challenge(cd.challenge, "register", .Some(user_id.clone()))?
+
+    let pk_bytes = try {
+        std.enc.hex_decode_vec(req.public_key_hex)?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Invalid public_key_hex")
+    }
+    if pk_bytes.len() != 32u64 {
+        fail bloodbase.core.BbError.BadRequest("Ed25519 passkey public key must be 32 bytes")
+    }
+    if req.credential_id.is_empty() {
+        fail bloodbase.core.BbError.BadRequest("credential_id is required")
+    }
+
+    let id = gen_random_id(16u64)?
+    let now = now_unix_secs()
+    let _ = try {
+        sql.exec(
+            "INSERT INTO _bb_passkeys(id, user_id, credential_id, public_key_hex, alg, sign_count, label, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(id.clone()),
+                sql.text(user_id.clone()),
+                sql.text(req.credential_id.clone()),
+                sql.text(req.public_key_hex.clone()),
+                sql.int(-8i64),
+                sql.int(0i64),
+                sql.text(req.label.clone()),
+                sql.int(now),
+            ],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Conflict("Credential ID already registered")
+    }
+
+    PasskeyRecord {
+        id: move id
+        user_id: user_id.clone()
+        credential_id: req.credential_id.clone()
+        public_key_hex: req.public_key_hex.clone()
+        alg: -8i64
+        sign_count: 0i64
+        label: req.label.clone()
+        created_at: now
+    }
+}
+
+pub fn begin_passkey_login(rp_id: str) -> PasskeyLoginOptions
+    needs { sql.Db, std.sys.Random, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    let challenge = gen_random_id(32u64)?
+    let exp = now_unix_secs() + 300i64
+    let _ = try {
+        sql.exec(
+            "INSERT INTO _bb_challenges(challenge, user_id, purpose, expires_at) VALUES(?, NULL, ?, ?)",
+            [sql.text(challenge.clone()), sql.text("login"), sql.int(exp)],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to store login challenge")
+    }
+    PasskeyLoginOptions {
+        challenge: move challenge
+        rp_id: rp_id.clone()
+    }
+}
+
+pub fn finish_passkey_login(req: PasskeyLoginFinish, rp_id: str) -> PasskeyRecord
+    needs { sql.Db, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    let (cd, cd_raw) = decode_client_data(req.client_data_json_b64)?
+    if cd.kind != "webauthn.get" {
+        fail bloodbase.core.BbError.BadRequest("Expected webauthn.get clientData type")
+    }
+    if !cd.origin.contains(rp_id) {
+        fail bloodbase.core.BbError.Unauthorized("Origin does not match rp_id")
+    }
+    consume_challenge(cd.challenge, "login", .None)?
+
+    let pk_opt = try {
+        sql.query_opt<PasskeyRecord>(
+            "SELECT id, user_id, credential_id, public_key_hex, alg, sign_count, label, created_at FROM _bb_passkeys WHERE credential_id = ?",
+            [sql.text(req.credential_id.clone())],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to lookup passkey")
+    }
+    let rec = pk_opt ?? fail bloodbase.core.BbError.Unauthorized("Unknown passkey credential")
+
+    let auth_data = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(req.authenticator_data_b64).view_of(), .UrlNoPad)?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Invalid base64url authenticatorData")
+    }
+    if auth_data.len() < 37u64 {
+        fail bloodbase.core.BbError.BadRequest("authenticatorData too short")
+    }
+
+    // Verify rpIdHash == sha256(rp_id)
+    let expected_rp_hash = std.crypto.sha256(std.bytes.of_str(rp_id).view_of())
+    let actual_rp_hash = auth_data.view_of()[0u64..32u64]
+    if !std.crypto.ct_eq(actual_rp_hash, expected_rp_hash) {
+        fail bloodbase.core.BbError.Unauthorized("rpIdHash mismatch")
+    }
+
+    // Verify User Present (UP) bit (0x01)
+    let flags = auth_data[32u64]
+    if (flags & 1u8) == 0u8 {
+        fail bloodbase.core.BbError.Unauthorized("User Presence flag not set")
+    }
+
+    // Verify sign_count monotonicity (0/0 allowed per WebAuthn spec)
+    let new_count = read_u32_be(auth_data.view_of(), 33u64)
+    if !(new_count == 0i64 && rec.sign_count == 0i64) && new_count <= rec.sign_count {
+        fail bloodbase.core.BbError.Unauthorized("Passkey sign_count replay detected")
+    }
+
+    // Verify Ed25519 signature over (authenticatorData || sha256(clientDataJSON))
+    let cd_hash = std.crypto.sha256(cd_raw.view_of())
+    let msg = std.bytes.Bytes.new()
+    msg.push_bytes(auth_data.view_of())
+    msg.push_bytes(cd_hash)
+
+    let sig_bytes = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(req.signature_b64).view_of(), .UrlNoPad)?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Invalid base64url signature")
+    }
+    if sig_bytes.len() != 64u64 {
+        fail bloodbase.core.BbError.Unauthorized("Invalid Ed25519 signature length")
+    }
+
+    let pk_vec = try {
+        std.enc.hex_decode_vec(rec.public_key_hex)?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Corrupt stored public key")
+    }
+    if pk_vec.len() != 32u64 {
+        fail bloodbase.core.BbError.Internal("Corrupt stored public key length")
+    }
+    let pk_arr: [u8; 32] = [
+        pk_vec[0], pk_vec[1], pk_vec[2], pk_vec[3], pk_vec[4], pk_vec[5], pk_vec[6], pk_vec[7],
+        pk_vec[8], pk_vec[9], pk_vec[10], pk_vec[11], pk_vec[12], pk_vec[13], pk_vec[14], pk_vec[15],
+        pk_vec[16], pk_vec[17], pk_vec[18], pk_vec[19], pk_vec[20], pk_vec[21], pk_vec[22], pk_vec[23],
+        pk_vec[24], pk_vec[25], pk_vec[26], pk_vec[27], pk_vec[28], pk_vec[29], pk_vec[30], pk_vec[31],
+    ]
+
+    let check = std.crypto.ed25519_verify_bytes(pk_arr, msg.view_of(), sig_bytes.view_of())
+    if check != .Valid {
+        fail bloodbase.core.BbError.Unauthorized("Passkey signature verification failed")
+    }
+
+    let _ = try {
+        sql.exec(
+            "UPDATE _bb_passkeys SET sign_count = ? WHERE id = ?",
+            [sql.int(new_count), sql.text(rec.id.clone())],
+        )?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to update sign_count")
+    }
+
+    rec
+}
+
+test "passkey Ed25519 register and login roundtrip" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        bloodbase.db.migrate_system()?
+        let rp_id = "localhost"
+        let seed = std.crypto.ed25519_keygen()?
+        let pub_arr = std.crypto.ed25519_public(seed)
+        let pub_hex = std.enc.hex_32(pub_arr)
+
+        // 1. Register
+        let reg_opts = begin_passkey_registration("u1", "ada@example.com", rp_id)?
+        let reg_cd = std.json.encode<ClientData>(ClientData {
+            kind: "webauthn.create"
+            challenge: reg_opts.challenge
+            origin: "http://localhost:8080"
+        })
+        let reg_cd_b64 = std.enc.base64_str(std.bytes.of_str(reg_cd).view_of(), .UrlNoPad)
+        let saved = finish_passkey_registration("u1", PasskeyRegisterFinish {
+            credential_id: "cred_ada_1"
+            public_key_hex: pub_hex
+            client_data_json_b64: reg_cd_b64
+            label: "MacBook TouchID"
+        }, rp_id)?
+        assert saved.user_id == "u1"
+        assert saved.alg == -8i64
+
+        // 2. Login
+        let login_opts = begin_passkey_login(rp_id)?
+        let login_cd = std.json.encode<ClientData>(ClientData {
+            kind: "webauthn.get"
+            challenge: login_opts.challenge
+            origin: "http://localhost:8080"
+        })
+        let login_cd_bytes = std.bytes.of_str(login_cd)
+        let login_cd_b64 = std.enc.base64_str(login_cd_bytes.view_of(), .UrlNoPad)
+
+        let auth_data = std.bytes.Bytes.new()
+        auth_data.push_bytes(std.crypto.sha256(std.bytes.of_str(rp_id).view_of()))
+        auth_data.push_byte(1u8) // UP flag
+        auth_data.push_u32_be(1u32) // sign_count = 1
+
+        let signed_payload = std.bytes.Bytes.new()
+        signed_payload.push_bytes(auth_data.view_of())
+        signed_payload.push_bytes(std.crypto.sha256(login_cd_bytes.view_of()))
+
+        let sig = std.crypto.ed25519_sign_bytes(seed, signed_payload.view_of())
+        let sig_b64 = std.enc.base64_str(sig, .UrlNoPad)
+        let auth_data_b64 = std.enc.base64_str(auth_data.view_of(), .UrlNoPad)
+
+        let authed = finish_passkey_login(PasskeyLoginFinish {
+            credential_id: "cred_ada_1"
+            client_data_json_b64: login_cd_b64
+            authenticator_data_b64: auth_data_b64
+            signature_b64: sig_b64
+        }, rp_id)?
+        assert authed.user_id == "u1"
+        assert authed.credential_id == "cred_ada_1"
+    }
+}

@@ -10,12 +10,49 @@ pub fn format_startup_error(msg: str) -> str {
     "HTTP ${resp.status}: ${err.to_json()}\n"
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+pub fn validate_schema_policies(schema: bloodbase.core.SchemaDef) fails { bloodbase.core.BbError } {
+    let anon = bloodbase.core.AuthContext.anon()
+    for col in schema.collections {
+        let r = bloodbase.core.PolicyRule.parse(col.policies.read)?
+        let _ = bloodbase.core.evaluate_read(r, anon)
+        let i = bloodbase.core.PolicyRule.parse(col.policies.insert)?
+        let u = bloodbase.core.PolicyRule.parse(col.policies.update)?
+        let d = bloodbase.core.PolicyRule.parse(col.policies.delete)?
+        let _ = bloodbase.core.check_row_access(i, anon, .None)
+        let _ = bloodbase.core.check_row_access(u, anon, .None)
+        let _ = bloodbase.core.check_row_access(d, anon, .None)
+    }
+}
+
+layer BloodBaseHttp(jwt_secret: str, rp_id: str): http.App needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        bloodbase.auth.register_auth_routes(mut b)?
+        b.add(.Get, "/health", 100u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) { return ans }
+        if req.route_id() == 100u32 {
+            return http.Response { status: 200u16, content_type: "application/json", headers: "", body: http.Body.Text("{\"status\":\"ok\"}") }
+        }
+        bloodbase.auth.dispatch_auth_route(req, jwt_secret, rp_id)
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let serve = if std.sys.Env.arg(1u64) is .Some(a) { a == "--serve" } else { false }
     let banner = try {
         let cfg = bloodbase.config.Config.load("bloodbase.json")?
         let schema = bloodbase.core.SchemaDef.load(cfg.schema_path)?
+        validate_schema_policies(schema)?
         provide { std.sys.Clock.Live, sql.sqlite.Open(cfg.db_path, .{}) } {
             bloodbase.db.migrate_schema(schema)?
+            if serve {
+                std.sys.Stdio.eprintln("BloodBase listening on http://127.0.0.1:${cfg.port}")
+                provide { std.tasks.PoolTasks, BloodBaseHttp(cfg.jwt_secret, cfg.rp_id) } {
+                    http.serve(cfg.port)?
+                }
+            }
         }
         startup_banner(cfg)
     } catch {
@@ -26,7 +63,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
         bloodbase.core.BbError.BadRequest(m) => format_startup_error(m)
         _ => {
             std.sys.Stdio.eprintln("BloodBase startup error")
-            format_startup_error("Startup or database migration error")
+            format_startup_error("Startup or server error")
         }
     }
     std.sys.Stdio.write_out(banner)?

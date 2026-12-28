@@ -1,0 +1,60 @@
+namespace bloodbase.auth
+
+@derive(sql.Row)
+pub struct ApiKeyRoleRow {
+    pub role: str
+}
+
+pub fn hash_api_key(raw_key: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(raw_key).view_of())
+    std.enc.hex_32(digest)
+}
+
+pub fn resolve_auth(req: http.Request, jwt_secret: str) -> bloodbase.core.AuthContext
+    needs { sql.Db, std.sys.Clock }
+    fails { bloodbase.core.BbError }
+{
+    if req.bearer() is .Some(tok) {
+        let claims = try {
+            verify_token(tok, jwt_secret)?
+        } catch {
+            _ => fail bloodbase.core.BbError.Unauthorized("Invalid or expired bearer token")
+        }
+        return bloodbase.core.AuthContext.user(claims.sub, claims.role)
+    }
+
+    if req.header("X-Api-Key") is .Some(raw_key) {
+        let kh = hash_api_key(raw_key)
+        let row_opt = try {
+            sql.query_opt<ApiKeyRoleRow>(
+                "SELECT role FROM _bb_api_keys WHERE key_hash = ?",
+                [sql.text(kh)],
+            )?
+        } catch {
+            _ => fail bloodbase.core.BbError.Internal("Failed to verify API key")
+        }
+        if row_opt is .Some(r) {
+            if r.role == "service_role" {
+                return bloodbase.core.AuthContext.service_role()
+            }
+            return bloodbase.core.AuthContext { user_id: .None, role: r.role }
+        }
+        fail bloodbase.core.BbError.Unauthorized("Invalid API key")
+    }
+
+    bloodbase.core.AuthContext.anon()
+}
+
+pub fn require_authenticated(ctx: bloodbase.core.AuthContext) -> str fails { bloodbase.core.BbError } {
+    if ctx.user_id is .Some(uid) {
+        return uid.clone()
+    }
+    fail bloodbase.core.BbError.Unauthorized("Authentication required")
+}
+
+test "hash_api_key is deterministic 64-char hex" {
+    let h1 = hash_api_key("bb_test_key")
+    let h2 = hash_api_key("bb_test_key")
+    assert h1 == h2
+    assert h1.len() == 64u64
+}

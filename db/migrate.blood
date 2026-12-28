@@ -7,7 +7,7 @@ pub struct TableNameRow {
 
 pub fn migrate_system() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(
-        "CREATE TABLE IF NOT EXISTS _bb_users (\n    id TEXT PRIMARY KEY,\n    email TEXT NOT NULL UNIQUE,\n    password_hash TEXT NOT NULL,\n    role TEXT NOT NULL DEFAULT 'authenticated',\n    created_at INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS _bb_api_keys (\n    id TEXT PRIMARY KEY,\n    name TEXT NOT NULL,\n    key_hash TEXT NOT NULL UNIQUE,\n    role TEXT NOT NULL,\n    created_at INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS _bb_changelog (\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    table_name TEXT NOT NULL,\n    op TEXT NOT NULL,\n    row_id TEXT NOT NULL,\n    row_json TEXT,\n    owner_id TEXT,\n    created_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_bb_changelog_table_seq ON _bb_changelog(table_name, seq);\nCREATE TABLE IF NOT EXISTS _bb_storage_objects (\n    id TEXT PRIMARY KEY,\n    bucket TEXT NOT NULL,\n    object_key TEXT NOT NULL,\n    owner_id TEXT,\n    content_type TEXT NOT NULL,\n    size_bytes INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    UNIQUE(bucket, object_key)\n);"
+        "CREATE TABLE IF NOT EXISTS _bb_users (\n    id TEXT PRIMARY KEY,\n    email TEXT NOT NULL UNIQUE,\n    password_hash TEXT NOT NULL,\n    role TEXT NOT NULL DEFAULT 'authenticated',\n    created_at INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS _bb_api_keys (\n    id TEXT PRIMARY KEY,\n    name TEXT NOT NULL,\n    key_hash TEXT NOT NULL UNIQUE,\n    role TEXT NOT NULL,\n    created_at INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS _bb_changelog (\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    table_name TEXT NOT NULL,\n    op TEXT NOT NULL,\n    row_id TEXT NOT NULL,\n    row_json TEXT,\n    owner_id TEXT,\n    created_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_bb_changelog_table_seq ON _bb_changelog(table_name, seq);\nCREATE TABLE IF NOT EXISTS _bb_storage_objects (\n    id TEXT PRIMARY KEY,\n    bucket TEXT NOT NULL,\n    object_key TEXT NOT NULL,\n    owner_id TEXT,\n    content_type TEXT NOT NULL,\n    size_bytes INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    UNIQUE(bucket, object_key)\n);\nCREATE TABLE IF NOT EXISTS _bb_passkeys (\n    id TEXT PRIMARY KEY,\n    user_id TEXT NOT NULL,\n    credential_id TEXT NOT NULL UNIQUE,\n    public_key_hex TEXT NOT NULL,\n    alg INTEGER NOT NULL,\n    sign_count INTEGER NOT NULL DEFAULT 0,\n    label TEXT NOT NULL DEFAULT '',\n    created_at INTEGER NOT NULL\n);\nCREATE TABLE IF NOT EXISTS _bb_challenges (\n    challenge TEXT PRIMARY KEY,\n    user_id TEXT,\n    purpose TEXT NOT NULL,\n    expires_at INTEGER NOT NULL\n);"
     )?
 }
 
@@ -59,11 +59,13 @@ test "migrate system tables idempotent" {
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '_bb_%' ORDER BY name",
             [],
         )?
-        assert rows.len() == 4
+        assert rows.len() == 6
         assert rows[0].name == "_bb_api_keys"
-        assert rows[1].name == "_bb_changelog"
-        assert rows[2].name == "_bb_storage_objects"
-        assert rows[3].name == "_bb_users"
+        assert rows[1].name == "_bb_challenges"
+        assert rows[2].name == "_bb_changelog"
+        assert rows[3].name == "_bb_passkeys"
+        assert rows[4].name == "_bb_storage_objects"
+        assert rows[5].name == "_bb_users"
     }
 }
 
