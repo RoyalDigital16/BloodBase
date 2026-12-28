@@ -1,0 +1,159 @@
+namespace bloodbase.sync
+
+fn find_eq_idx(s: str) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 61u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn parse_sync_params(raw_query: [u8]) -> (str, i64) fails { bloodbase.core.BbError } {
+    if raw_query.len() == 0u64 {
+        fail bloodbase.core.BbError.BadRequest("Missing table query parameter")
+    }
+    let qs = try {
+        std.text.from_utf8_slice(raw_query)?
+    } catch {
+        _ => fail bloodbase.core.BbError.BadRequest("Query string must be UTF-8")
+    }
+    let table = ""
+    let since: i64 = 0i64
+    for pair in qs.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq = find_eq_idx(pair) ?? continue
+        let k = pair[0u64..eq].clone()
+        let v = pair[(eq + 1u64)..pair.len()].clone()
+        if k == "table" {
+            table = move v
+        } else if k == "since" {
+            since = try { std.num.parse_i64(v)? } catch {
+                _ => fail bloodbase.core.BbError.BadRequest("Invalid since cursor")
+            }
+        }
+    }
+    if table.is_empty() {
+        fail bloodbase.core.BbError.BadRequest("Missing table query parameter")
+    }
+    (move table, since)
+}
+
+pub fn collect_replay_events(
+    table: str,
+    since_seq: i64,
+    rule: bloodbase.core.PolicyRule,
+    ctx: bloodbase.core.AuthContext,
+) -> Vec<SyncEvent>
+    needs { sql.Db }
+    fails { bloodbase.core.BbError }
+{
+    let entries = try {
+        bloodbase.db.list_changes_since(table, since_seq, 200i64)?
+    } catch {
+        _ => fail bloodbase.core.BbError.Internal("Failed to read changelog for sync")
+    }
+    let out: Vec<SyncEvent> = []
+    for entry in move entries {
+        if bloodbase.core.check_row_access(rule, ctx, entry.owner_id) {
+            out.push(SyncEvent {
+                seq: entry.seq
+                table: entry.table_name
+                op: entry.op
+                row_id: entry.row_id
+                row_json: entry.row_json
+                owner_id: entry.owner_id
+            })
+        }
+    }
+    out
+}
+
+pub fn format_sse_stream(events: [SyncEvent]) -> str {
+    let out = std.bytes.Bytes.new()
+    for ev in events {
+        let id_str = "${ev.seq}"
+        let payload = std.json.encode<SyncEvent>(ev)
+        http.write_sse_event(mut out, .Some("change"), .Some(id_str), payload, .None)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn handle_sse_stream(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let (table, since) = parse_sync_params(req.query())?
+        let col = bloodbase.db.find_collection(schema, table)?
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let rule = bloodbase.core.PolicyRule.parse(col.policies.read)?
+        if bloodbase.core.evaluate_read(rule, ctx) == .DenyAll {
+            fail bloodbase.core.BbError.Forbidden("Read access denied by table policy")
+        }
+        let events = collect_replay_events(table, since, rule, ctx)?
+        let body_text = format_sse_stream(events.view_of())
+        http.Response {
+            status: 200u16
+            content_type: "text/event-stream"
+            headers: "Cache-Control: no-cache\r\n"
+            body: http.Body.Text(body_text)
+        }
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+test "property: sync cursor replay preserves order and RLS isolation" {
+    let schema_json = "{\"collections\":[{\"name\":\"notes\",\"columns\":[{\"name\":\"body\",\"type\":\"text\",\"required\":true},{\"name\":\"owner_id\",\"type\":\"text\",\"required\":true}],\"policies\":{\"read\":\"owner:owner_id\",\"insert\":\"owner:owner_id\"}}]}"
+    let schema = std.json.decode<bloodbase.core.SchemaDef>(schema_json) ?? bloodbase.core.SchemaDef {}
+    let col = schema.collections[0]
+    let u1 = bloodbase.core.AuthContext.user("u1", "authenticated")
+    let u2 = bloodbase.core.AuthContext.user("u2", "authenticated")
+    let rule = bloodbase.core.PolicyRule.Owner("owner_id")
+
+    verify.property(seed: 77, trials: 30) { mut t =>
+        provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+            let ok_init = try {
+                bloodbase.db.migrate_schema(schema)?
+                true
+            } catch { e => { let _ = e; false } }
+            if !ok_init { return false }
+
+            let n_u1 = t.uint_span(1u64, 5u64)
+            let n_u2 = t.uint_span(1u64, 5u64)
+            let seqs_u1: Vec<i64> = []
+            let ok_ops = try {
+                for i in 0u64..n_u1 {
+                    let (_, s) = bloodbase.db.insert_row(col, u1, "{\"body\":\"note_${i}\"}")?
+                    seqs_u1.push(s)
+                }
+                for j in 0u64..n_u2 {
+                    let _ = bloodbase.db.insert_row(col, u2, "{\"body\":\"secret_${j}\"}")?
+                }
+                true
+            } catch { e => { let _ = e; false } }
+            if !ok_ops { return false }
+
+            let pivot = seqs_u1[0]
+            let replay_u1 = try {
+                collect_replay_events("notes", pivot, rule, u1)?
+            } catch { e => { let _ = e; return false } }
+
+            let ordered = true
+            let prev = pivot
+            for ev in replay_u1 {
+                if ev.seq <= prev { ordered = false }
+                if ev.owner_id != .Some("u1") { ordered = false }
+                prev = ev.seq
+            }
+            ordered && replay_u1.len() == (n_u1 - 1u64)
+        }
+    }
+}

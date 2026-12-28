@@ -9,6 +9,9 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Patch, "/api/v1/collections/{table}/{id}", 13u32)?
     b.add(.Delete, "/api/v1/collections/{table}/{id}", 14u32)?
     b.add(.Get, "/api/v1/changelog/{table}", 15u32)?
+    b.add(.Get, "/api/v1/sync/stream", 20u32)?
+    b.add(.Get, "/api/v1/sync/ws", 21u32)?
+    b.add(.Post, "/api/v1/sync/ws", 22u32)?
 }
 
 pub fn dispatch_route(
@@ -27,6 +30,9 @@ pub fn dispatch_route(
         13u32 => handle_collection_update(req, schema, jwt_secret)
         14u32 => handle_collection_delete(req, schema, jwt_secret)
         15u32 => handle_changelog_list(req, schema, jwt_secret)
+        20u32 => bloodbase.sync.handle_sse_stream(req, schema, jwt_secret)
+        21u32 => bloodbase.sync.handle_ws_upgrade(req, schema, jwt_secret)
+        22u32 => bloodbase.sync.handle_ws_message(req, schema, jwt_secret)
         _ => bloodbase.auth.dispatch_auth_route(req, jwt_secret, rp_id)
     }
 }

@@ -52,16 +52,16 @@ Chaque phase doit passer `blood test`, `blood check` et `blood lint` avant de pa
   - [x] Tests CRUD complets avec politiques `Public`, `Authenticated`, `Owner`, `Deny`
 
 ## Phase 5 : Live Sync (SSE & WebSocket)
-- [ ] **5.1 Hub de diffusion (`sync/hub.blood`)**
-  - [ ] Gérer la liste des abonnés par table (`Shared<Mutex<...>>`) avec canaux de notification
-  - [ ] Publier les événements `{ seq, table, op, row_id, row_json, owner_id }` après commit
-- [ ] **5.2 Rattrapage par curseur & SSE (`sync/sse.blood`)**
-  - [ ] Implémenter `GET /api/v1/sync/stream?table=...&since=...`
-  - [ ] Rejouer `_bb_changelog WHERE seq > since` filtré par politique `read` avant de streamer le direct
-- [ ] **5.3 WebSocket Sync (`sync/ws.blood`)**
-  - [ ] Implémenter `GET /api/v1/sync/ws` avec `http.write_websocket_upgrade`
-  - [ ] Gérer `subscribe`, `unsubscribe`, `ping` et filtrage RLS par client
-  - [ ] Tests `verify.property` sur la continuité du curseur `since` sans perte ni fuite RLS
+- [x] **5.1 Hub de diffusion (`sync/hub.blood`)**
+  - [x] Gérer la liste des abonnés par table (`Shared<Mutex<...>>`) avec canaux de notification
+  - [x] Publier les événements `{ seq, table, op, row_id, row_json, owner_id }` après commit
+- [x] **5.2 Rattrapage par curseur & SSE (`sync/sse.blood`)**
+  - [x] Implémenter `GET /api/v1/sync/stream?table=...&since=...`
+  - [x] Rejouer `_bb_changelog WHERE seq > since` filtré par politique `read` avant de streamer le direct
+- [x] **5.3 WebSocket Sync (`sync/ws.blood`)**
+  - [x] Implémenter `GET /api/v1/sync/ws` avec `http.write_websocket_upgrade`
+  - [x] Gérer `subscribe`, `unsubscribe`, `ping` et filtrage RLS par client
+  - [x] Tests `verify.property` sur la continuité du curseur `since` sans perte ni fuite RLS
 
 ## Phase 6 : Stockage de fichiers (Storage)
 - [ ] **6.1 Buckets & métadonnées (`storage/buckets.blood`)**

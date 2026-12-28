@@ -1,0 +1,149 @@
+namespace bloodbase.sync
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type")
+pub enum WsClientMsg {
+    @std.Json(rename: "subscribe")
+    Subscribe { table: str, since: i64 = 0i64 },
+    @std.Json(rename: "unsubscribe")
+    Unsubscribe { table: str },
+    @std.Json(rename: "ping")
+    Ping,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type")
+pub enum WsServerMsg {
+    @std.Json(rename: "ready")
+    Ready { seq: i64 },
+    @std.Json(rename: "change")
+    Change { event: SyncEvent },
+    @std.Json(rename: "pong")
+    Pong,
+    @std.Json(rename: "error")
+    Error { code: str, message: str },
+}
+
+pub fn process_ws_message(
+    raw_msg: str,
+    schema: bloodbase.core.SchemaDef,
+    ctx: bloodbase.core.AuthContext,
+    hub: SyncHub,
+) -> Vec<WsServerMsg>
+    needs { sql.Db }
+{
+    let msg = try {
+        std.json.decode<WsClientMsg>(raw_msg)?
+    } catch {
+        std.json.Bad { .. } => return [WsServerMsg.Error { code: "bad_request", message: "Invalid WebSocket JSON message" }]
+    }
+    match msg {
+        .Ping => [WsServerMsg.Pong]
+        .Unsubscribe { table } => {
+            let _ = table
+            [WsServerMsg.Pong]
+        }
+        .Subscribe { table, since } => {
+            let res = try {
+                let col = bloodbase.db.find_collection(schema, table)?
+                let rule = bloodbase.core.PolicyRule.parse(col.policies.read)?
+                if bloodbase.core.evaluate_read(rule, ctx) == .DenyAll {
+                    fail bloodbase.core.BbError.Forbidden("Read access denied by table policy")
+                }
+                let sub_id = hub.subscribe(table, ctx)
+                let events = collect_replay_events(table, since, rule, ctx)?
+                let out: Vec<WsServerMsg> = []
+                let last_seq = since
+                for ev in move events {
+                    if ev.seq > last_seq {
+                        last_seq = ev.seq
+                    }
+                    hub.publish(ev.clone(), rule)
+                    out.push(WsServerMsg.Change { event: move ev })
+                }
+                let _ = hub.drain(sub_id)
+                hub.unsubscribe(sub_id)
+                out.push(WsServerMsg.Ready { seq: last_seq })
+                out
+            } catch {
+                e => [WsServerMsg.Error { code: e.error_code(), message: e.message() }]
+            }
+            res
+        }
+    }
+}
+
+pub fn handle_ws_message(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let raw = try {
+            std.text.from_utf8_slice(req.body_bytes())?
+        } catch {
+            _ => fail bloodbase.core.BbError.BadRequest("Request body must be valid UTF-8")
+        }
+        let hub = SyncHub.new()
+        let msgs = process_ws_message(raw, schema, ctx, hub)
+        hub.release()
+        http.Response.json(200u16, msgs)
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+pub fn handle_ws_upgrade(
+    req: http.Request,
+    schema: bloodbase.core.SchemaDef,
+    jwt_secret: str,
+) -> http.Response
+    needs { sql.Db, std.sys.Clock }
+{
+    let res = try {
+        let _ctx = bloodbase.auth.resolve_auth(req, jwt_secret)?
+        let _ = schema.collections.len()
+        let client_key = req.header("Sec-WebSocket-Key") ?? fail bloodbase.core.BbError.BadRequest("Missing Sec-WebSocket-Key header")
+        let tx = std.bytes.Bytes.new()
+        let ok = http.write_websocket_upgrade(mut tx, client_key, "", b"")
+        if !ok {
+            fail bloodbase.core.BbError.BadRequest("Invalid Sec-WebSocket-Key")
+        }
+        let raw = std.text.from_utf8_slice(tx.view_of()) ?? ""
+        http.Response {
+            status: 101u16
+            content_type: "text/plain"
+            headers: raw
+            body: http.Body.Empty
+        }
+    } catch {
+        e => e.to_http_response()
+    }
+    res
+}
+
+test "ws subscribe replays changes and emits ready" {
+    let schema_json = "{\"collections\":[{\"name\":\"todos\",\"columns\":[{\"name\":\"title\",\"type\":\"text\",\"required\":true},{\"name\":\"owner_id\",\"type\":\"text\",\"required\":true}],\"policies\":{\"read\":\"owner:owner_id\",\"insert\":\"owner:owner_id\"}}]}"
+    let schema = std.json.decode<bloodbase.core.SchemaDef>(schema_json)?
+    let col = schema.collections[0]
+    let u1 = bloodbase.core.AuthContext.user("u1", "authenticated")
+
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        bloodbase.db.migrate_schema(schema)?
+        let (_, seq) = bloodbase.db.insert_row(col, u1, "{\"title\":\"Sync item\"}")?
+        let hub = SyncHub.new()
+        let msgs = process_ws_message(
+            "{\"type\":\"subscribe\",\"table\":\"todos\",\"since\":0}",
+            schema,
+            u1,
+            hub,
+        )
+        hub.release()
+        assert msgs.len() == 2u64
+        assert msgs[1] == WsServerMsg.Ready { seq }
+    }
+}

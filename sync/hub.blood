@@ -1,0 +1,113 @@
+namespace bloodbase.sync
+
+@derive(std.Json, Eq, Show)
+pub struct SyncEvent {
+    pub seq: i64
+    pub table: str
+    pub op: str
+    pub row_id: str
+    pub row_json: Option<str>
+    pub owner_id: Option<str>
+}
+
+pub struct Subscriber {
+    pub id: u64
+    pub table: str
+    pub ctx: bloodbase.core.AuthContext
+    pub queue: Vec<SyncEvent>
+}
+
+pub struct HubState {
+    pub next_id: u64 = 1u64
+    pub subscribers: Vec<Subscriber> = []
+}
+
+pub linear struct SyncHub {
+    pub state: std.sync.Shared<std.sync.Mutex<HubState>>
+}
+
+pub fn SyncHub.new() -> SyncHub {
+    SyncHub {
+        state: std.sync.Shared.new_mutex<HubState>(HubState {})
+    }
+}
+
+pub fn SyncHub.subscribe(hub: SyncHub, table: str, ctx: bloodbase.core.AuthContext) -> u64 {
+    std.sync.Shared.with_mutex(hub.state, { mut st =>
+        let sid = st.next_id
+        st.next_id += 1u64
+        st.subscribers.push(Subscriber {
+            id: sid
+            table: table.clone()
+            ctx: ctx.clone()
+            queue: []
+        })
+        sid
+    })
+}
+
+pub fn SyncHub.unsubscribe(hub: SyncHub, sub_id: u64) {
+    std.sync.Shared.with_mutex(hub.state, { mut st =>
+        st.subscribers.retain({ s => s.id != sub_id })
+    })
+}
+
+pub fn SyncHub.publish(hub: SyncHub, ev: SyncEvent, read_rule: bloodbase.core.PolicyRule) {
+    std.sync.Shared.with_mutex(hub.state, { mut st =>
+        for s in mut st.subscribers {
+            if s.table == ev.table {
+                if bloodbase.core.check_row_access(read_rule, s.ctx, ev.owner_id) {
+                    s.queue.push(ev.clone())
+                }
+            }
+        }
+    })
+}
+
+pub fn SyncHub.drain(hub: SyncHub, sub_id: u64) -> Vec<SyncEvent> {
+    std.sync.Shared.with_mutex(hub.state, { mut st =>
+        for s in mut st.subscribers {
+            if s.id == sub_id {
+                let out: Vec<SyncEvent> = []
+                for item in move std.mem.take(mut s.queue) {
+                    out.push(move item)
+                }
+                return out
+            }
+        }
+        []
+    })
+}
+
+pub fn SyncHub.release(move hub: SyncHub) {
+    let SyncHub { state } = hub
+    state.release_mutex()
+}
+
+test "hub publish filters events by RLS policy" {
+    let hub = SyncHub.new()
+    let u1 = bloodbase.core.AuthContext.user("u1", "authenticated")
+    let u2 = bloodbase.core.AuthContext.user("u2", "authenticated")
+    let s1 = hub.subscribe("todos", u1)
+    let s2 = hub.subscribe("todos", u2)
+
+    let ev = SyncEvent {
+        seq: 1i64
+        table: "todos"
+        op: "INSERT"
+        row_id: "r1"
+        row_json: .Some("{\"id\":\"r1\"}")
+        owner_id: .Some("u1")
+    }
+    hub.publish(ev, .Owner("owner_id"))
+
+    let d1 = hub.drain(s1)
+    let d2 = hub.drain(s2)
+    assert d1.len() == 1u64
+    assert d1[0].row_id == "r1"
+    assert d2.len() == 0u64
+
+    hub.unsubscribe(s1)
+    hub.unsubscribe(s2)
+    hub.release()
+}
